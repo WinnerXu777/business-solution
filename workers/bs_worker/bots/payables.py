@@ -63,8 +63,10 @@ def round_bps(cents, bps):
 
 
 class Payables:
-    def __init__(self, procurement):
+    def __init__(self, fixtures, tenant, procurement):
         self.procurement = procurement
+        # Procurement keeps only vendor IDs; invoices name vendors, so resolve against the records.
+        self.vendors = {row["id"]: row for row in fixtures["vendors"] if row["tenantId"] == tenant}
         self.bills = {}
         self.invoice_numbers = {}
         self.exceptions = {}
@@ -74,7 +76,7 @@ class Payables:
             document = extract(entry, proposal)
         except ValueError:
             return issue("invoice_extraction_needs_review")
-        vendors = [key for key, row in self.procurement.vendors.items()
+        vendors = [key for key, row in self.vendors.items()
                    if normalized(document.vendor) in {normalized(key), normalized(row["name"])}]
         if len(vendors) != 1:
             return issue("vendor_unresolved")

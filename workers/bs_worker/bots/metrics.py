@@ -36,11 +36,14 @@ class BotMetrics:
             self.approvals[row.approval_id] = row
         if view["status"] not in {"running", "pending_approval"} and state != "pending_approval":
             row.settled = row.settled or now
-            row.handled = state != "duplicate"
-            row.escalated = state in {"exception", "staff_review"} or view["status"] == "unknown" or (
-                state == "held" and output.get("reason") in {"dispute", "reconcile_promise_balance", "reconcile_delivery"}
+            completed = view["status"] == "completed"
+            # A failed or denied run was not handled by the bot; failures need a person.
+            row.handled = completed and state != "duplicate"
+            row.escalated = view["status"] in {"unknown", "failed"} or completed and (
+                state in {"exception", "staff_review"} or state == "held"
+                and output.get("reason") in {"dispute", "reconcile_promise_balance", "reconcile_delivery"}
             )
-            row.approved = row.approval_id is not None and view["status"] == "completed"
+            row.approved = row.approval_id is not None and completed
 
     def local_approved(self, approval_id, now):
         if row := self.approvals.get(approval_id):
@@ -52,6 +55,8 @@ class BotMetrics:
         for bot in BOT_IDS:
             rows = [row for row in self.runs.values() if row.bot == bot]
             requested = sum(row.approval_id is not None for row in rows)
+            # Rate over decided approvals only, so a request awaiting sign-off is not a rejection.
+            decided = sum(row.approval_id is not None and row.settled is not None for row in rows)
             approved = sum(row.approved for row in rows)
             times = [max(0, (row.settled - row.started).total_seconds() * 1000)
                      for row in rows if row.settled is not None and row.handled]
@@ -59,7 +64,7 @@ class BotMetrics:
                 "botId": bot, "handled": sum(row.handled for row in rows),
                 "escalated": sum(row.escalated for row in rows),
                 "approvalRequested": requested, "approved": approved,
-                "approvalRate": approved / requested if requested else None,
+                "approvalRate": approved / decided if decided else None,
                 "averageCycleTimeMs": round(mean(times)) if times else None,
             })
         return metrics

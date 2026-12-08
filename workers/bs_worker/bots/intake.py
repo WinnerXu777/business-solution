@@ -30,7 +30,7 @@ PREFIXES = {"order-entry": "ord-lane-", "quote": "quote-lane-", "customer-servic
 class Intake:
     def __init__(self, fixtures, tenant, procurement):
         self.sales = Sales(fixtures, tenant, procurement)
-        self.ap = Payables(procurement)
+        self.ap = Payables(fixtures, tenant, procurement)
         self.service = CustomerService(tenant)
         self.orders = {row["id"]: row for row in fixtures["orders"] if row["tenantId"] == tenant}
         self.approver = next((grant["actor"]["id"] for grant in fixtures["grants"]
