@@ -668,7 +668,7 @@
         "enabled": true
       },
       "unit": "actions",
-      "allowance": 12,
+      "allowance": 200,
       "windowStart": "2026-11-01T00:00:00Z",
       "windowEnd": "2026-12-01T00:00:00Z"
     },
@@ -734,7 +734,7 @@
         "enabled": true
       },
       "unit": "actions",
-      "allowance": 12,
+      "allowance": 200,
       "windowStart": "2026-11-01T00:00:00Z",
       "windowEnd": "2026-12-01T00:00:00Z"
     }

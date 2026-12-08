@@ -15,7 +15,7 @@ The owner builds it in Toronto on evenings and weekends, about 15–25 hours a w
 
 Set the shared interfaces and demo acceptance checks first. Give several Codex sessions separate, narrowly scoped tasks with their own branches and worktrees. Use the available Codex quota for independent work and bring in Claude to review integration candidates. The owner makes product and design decisions, reviews risky changes, integrates the branches and runs each milestone demo. Plan around the owner’s review time and carry unfinished work into another milestone when needed. [Roadmap](roadmap.md) · [Agent workflow](dev-workflow.md)
 
-Read the [architecture](architecture.md) for stack choices and the [module scopes](modules.md) for what each feature does and what data it uses.
+Read the [architecture](architecture.md) for stack choices and the [module scopes](modules.md) for what each feature does and what data it uses. The [proof of concept](poc.md) ties every module and the category intelligence and enrichment module into one end-to-end walkthrough.
 
 ## Research references
 
