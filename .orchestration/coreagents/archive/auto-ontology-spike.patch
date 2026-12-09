@@ -1,0 +1,3332 @@
+diff --git a/apps/api/src/app.ts b/apps/api/src/app.ts
+index 92e9009..12ece94 100644
+--- a/apps/api/src/app.ts
++++ b/apps/api/src/app.ts
+@@ -17,6 +17,7 @@ import { PostgresGovernanceStore } from '../../../packages/core/src/governance/s
+ import { registerAutomation } from './automation/index.ts';
+ import { governanceRoutes, type VerifiedIdentity } from './governance/index.ts';
+ import { bearerToken } from './governance/identity.ts';
++import { createAnalyticsAdapter } from './insights/analytics-config.ts';
+ import { insightTools, registerInsightsRoutes } from './insights/routes.ts';
+ import { createPlatformFixtureIdentityVerifier, platformRoutes } from './platform/index.ts';
+ import { platformPostgres } from './platform/postgres.ts';
+@@ -108,6 +109,7 @@ export function createApp(env: NodeJS.ProcessEnv = process.env) {
+           : undefined,
+       ),
+       scoring: createFixtureScoringAdapter(),
++      analytics: createAnalyticsAdapter(env, fixtures),
+     },
+   });
+   const services: ReturnType<typeof createPlatformServices> = createPlatformServices({
+diff --git a/apps/api/src/insights/analytics-config.ts b/apps/api/src/insights/analytics-config.ts
+new file mode 100644
+index 0000000..abcc924
+--- /dev/null
++++ b/apps/api/src/insights/analytics-config.ts
+@@ -0,0 +1,65 @@
++import type { AnalyticsAdapter } from '../../../../packages/adapters/src/index.ts';
++import {
++  createAutoOntologyAdapter,
++  createFixtureAnalyticsAdapter,
++  type AutoOntologyTenant,
++} from '../../../../packages/adapters/src/analytics/index.ts';
++import type { DemoFixtures } from '@bs/contracts';
++
++const invalid = (detail: string) => new Error('Invalid analytics configuration: ' + detail + '.');
++
++/**
++ * Choose the analytics engine from the environment.
++ *
++ * - `BS_ANALYTICS_ENGINE` unset or `fixture`: the deterministic fixture engine.
++ * - `BS_ANALYTICS_ENGINE=auto-ontology`: one Auto Ontology deployment (or service user) per
++ *   workspace from `AUTO_ONTOLOGY_TENANTS`, a JSON object keyed by tenant ID whose values hold
++ *   `baseUrl`, `tokenEnv` (the name of the variable holding that workspace's API token) and an
++ *   optional `targetDb`. Workspaces not listed fail closed.
++ */
++export function createAnalyticsAdapter(
++  env: NodeJS.ProcessEnv,
++  fixtures: DemoFixtures,
++): AnalyticsAdapter {
++  const engine = env.BS_ANALYTICS_ENGINE ?? 'fixture';
++  if (engine === 'fixture') return createFixtureAnalyticsAdapter(fixtures);
++  if (engine !== 'auto-ontology') throw invalid('unknown BS_ANALYTICS_ENGINE');
++
++  let parsed: unknown;
++  try {
++    parsed = JSON.parse(env.AUTO_ONTOLOGY_TENANTS ?? '');
++  } catch {
++    throw invalid('AUTO_ONTOLOGY_TENANTS must be a JSON object');
++  }
++  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
++    throw invalid('AUTO_ONTOLOGY_TENANTS must be a JSON object');
++  }
++  const tenants = new Map<string, AutoOntologyTenant>();
++  for (const [tenantId, value] of Object.entries(parsed as Record<string, unknown>)) {
++    if (!value || typeof value !== 'object') throw invalid('entry for ' + tenantId);
++    const { baseUrl, tokenEnv, targetDb } = value as Record<string, unknown>;
++    let url: URL;
++    try {
++      url = new URL(String(baseUrl));
++    } catch {
++      throw invalid('baseUrl for ' + tenantId);
++    }
++    if (url.protocol !== 'https:' && url.protocol !== 'http:') throw invalid('baseUrl for ' + tenantId);
++    if (url.username || url.password) throw invalid('baseUrl for ' + tenantId + ' holds credentials');
++    if (typeof tokenEnv !== 'string' || !/^[A-Z][A-Z0-9_]*$/.test(tokenEnv)) {
++      throw invalid('tokenEnv for ' + tenantId);
++    }
++    const token = env[tokenEnv];
++    if (!token) throw invalid(tokenEnv + ' is not set');
++    if (targetDb !== undefined && typeof targetDb !== 'string') throw invalid('targetDb for ' + tenantId);
++    tenants.set(tenantId, { baseUrl: url.origin, token, ...(targetDb ? { targetDb } : {}) });
++  }
++  const timeout = env.AUTO_ONTOLOGY_TIMEOUT_MS ? Number(env.AUTO_ONTOLOGY_TIMEOUT_MS) : undefined;
++  if (timeout !== undefined && !(Number.isInteger(timeout) && timeout > 0)) {
++    throw invalid('AUTO_ONTOLOGY_TIMEOUT_MS');
++  }
++  return createAutoOntologyAdapter({
++    tenant: (tenantId) => tenants.get(tenantId),
++    timeoutMs: timeout,
++  });
++}
+diff --git a/apps/api/test/insights/analytics-views.test.ts b/apps/api/test/insights/analytics-views.test.ts
+new file mode 100644
+index 0000000..c8658fd
+--- /dev/null
++++ b/apps/api/test/insights/analytics-views.test.ts
+@@ -0,0 +1,106 @@
++import assert from 'node:assert/strict';
++import { randomUUID } from 'node:crypto';
++import test from 'node:test';
++import { loadDemoFixtures } from '@bs/contracts';
++import pg from 'pg';
++import { createFixtureAnalyticsAdapter } from '../../../../packages/adapters/src/analytics/index.ts';
++import { provisionReader, revokeReader } from '../../../../infra/analytics-reader.mjs';
++
++// Runs against a disposable database that has the fixture seed and migrations applied:
++//   psql "$URL" -f packages/contracts/fixtures/seed.sql && DATABASE_URL="$URL" node infra/migrate.mjs
++//   BS_TEST_DATABASE_URL="$URL" node --test apps/api/test/insights/analytics-views.test.ts
++const url = process.env.BS_TEST_DATABASE_URL;
++const fixtures = loadDemoFixtures();
++const questions = [
++  'How much is overdue?',
++  'Which SKUs are low stock?',
++  "Which customers haven't ordered lately?",
++  'Who are our top customers?',
++];
++
++function asReader(role: string, password: string) {
++  const target = new URL(url!);
++  target.username = role;
++  target.password = password;
++  return new pg.Client({ connectionString: target.toString() });
++}
++
++const plain = (value: unknown) =>
++  value instanceof Date
++    ? value.toISOString().slice(0, 10)
++    : typeof value === 'string' && /^-?\d+(\.\d+)?$/.test(value)
++      ? Number(value)
++      : value;
++
++test('analytics views isolate workspaces and stay read-only', { skip: !url }, async (t) => {
++  const admin = new pg.Client({ connectionString: url });
++  await admin.connect();
++  const suffix = randomUUID().slice(0, 8);
++  const password = randomUUID();
++  const roles = { rivetquay: 'ao_test_rq_' + suffix, spoolharbour: 'ao_test_sh_' + suffix };
++  t.after(async () => {
++    for (const role of Object.values(roles)) {
++      await revokeReader(admin, role);
++      await admin.query(`DROP ROLE IF EXISTS ${admin.escapeIdentifier(role)}`);
++    }
++    await admin.end();
++  });
++  await provisionReader(admin, { tenantId: 'tenant-rivetquay', role: roles.rivetquay, password });
++  await provisionReader(admin, { tenantId: 'tenant-spoolharbour', role: roles.spoolharbour, password });
++  await assert.rejects(
++    provisionReader(admin, { tenantId: 'tenant-spoolharbour', role: roles.rivetquay }),
++    /another workspace/,
++  );
++
++  const owner = await admin.query('SELECT count(*)::int AS n FROM analytics.customer');
++  assert.equal(owner.rows[0].n, 0, 'an unmapped role sees no rows, including the owner');
++
++  const rivetquay = asReader(roles.rivetquay, password);
++  const spoolharbour = asReader(roles.spoolharbour, password);
++  await rivetquay.connect();
++  await spoolharbour.connect();
++  t.after(() => Promise.all([rivetquay.end(), spoolharbour.end()]));
++
++  const ids = async (client: pg.Client) =>
++    (await client.query('SELECT customer_id FROM customer ORDER BY 1')).rows.map(
++      (row) => row.customer_id,
++    );
++  const expected = (tenantId: string) =>
++    fixtures.customers
++      .filter((customer) => customer.tenantId === tenantId)
++      .map((customer) => customer.id)
++      .sort();
++  assert.deepEqual(await ids(rivetquay), expected('tenant-rivetquay'));
++  assert.deepEqual(await ids(spoolharbour), expected('tenant-spoolharbour'));
++
++  for (const sql of [
++    'SELECT * FROM demo_fixture.customer',
++    'SELECT * FROM analytics_access.reader',
++    'SELECT * FROM governance.audit',
++    "DELETE FROM analytics.customer WHERE customer_id = 'cust-001'",
++    'CREATE TABLE analytics.scratch (id int)',
++  ]) {
++    await assert.rejects(rivetquay.query(sql), undefined, sql);
++  }
++  await rivetquay.query('SET ROLE analytics_reader');
++  assert.deepEqual(await ids(rivetquay), [], 'switching to the group role drops all rows');
++  await rivetquay.query('RESET ROLE');
++
++  // The fixture engine's SQL must run against the real views and agree with its own rows.
++  const adapter = createFixtureAnalyticsAdapter(fixtures);
++  for (const question of questions) {
++    const answer = adapter.answer({
++      tenantId: 'tenant-rivetquay',
++      actorId: 'actor-operator',
++      question,
++      conversationId: null,
++    });
++    assert.equal(answer.status, 'answered', question);
++    const { rows } = await rivetquay.query({ text: answer.sql!, rowMode: 'array' });
++    assert.deepEqual(
++      rows.map((row: unknown[]) => row.map(plain)),
++      answer.rows,
++      question,
++    );
++  }
++});
+diff --git a/apps/api/test/insights/analytics.test.ts b/apps/api/test/insights/analytics.test.ts
+new file mode 100644
+index 0000000..b2139ad
+--- /dev/null
++++ b/apps/api/test/insights/analytics.test.ts
+@@ -0,0 +1,182 @@
++import assert from 'node:assert/strict';
++import { randomUUID } from 'node:crypto';
++import { createServer, type IncomingMessage } from 'node:http';
++import type { AddressInfo } from 'node:net';
++import test from 'node:test';
++import { loadDemoFixtures } from '@bs/contracts';
++import { createApp } from '../../src/app.ts';
++import { createAnalyticsAdapter } from '../../src/insights/analytics-config.ts';
++
++const fixtures = loadDemoFixtures();
++const [operator, , reader, , isolation] = fixtures.grants;
++
++function bindings(...grants: typeof fixtures.grants) {
++  const tokens = grants.map(() => randomUUID());
++  return {
++    tokens,
++    env: JSON.stringify(
++      Object.fromEntries(
++        grants.map((grant, index) => [
++          tokens[index],
++          { tenantId: grant.tenantId, actorId: grant.actor.id },
++        ]),
++      ),
++    ),
++  };
++}
++
++function restCall(token: string, grant = operator, question = 'How much is overdue?') {
++  return {
++    method: 'POST' as const,
++    url: '/v1/tools/analytics.answer.read',
++    headers: { authorization: `Bearer ${token}` },
++    payload: {
++      tool: 'analytics.answer.read',
++      input: { question, conversationId: null },
++      envelope: {
++        version: 'v1',
++        tenantId: grant.tenantId,
++        actor: grant.actor,
++        source: 'rest',
++        traceId: 'analytics-trace',
++        correlationId: 'analytics-correlation',
++        idempotencyKey: randomUUID(),
++      },
++    },
++  };
++}
++
++test('REST and MCP expose the governed analytics tool with the fixture engine', async (t) => {
++  const { tokens, env } = bindings(reader, operator);
++  const app = createApp({ FIXTURE_BEARER_BINDINGS: env });
++  t.after(() => app.close());
++
++  const rest = await app.inject(restCall(tokens[0], reader));
++  assert.equal(rest.statusCode, 200);
++  const body = rest.json();
++  assert.equal(body.state, 'ok');
++  assert.equal(body.output.engine, 'fixture');
++  assert.equal(body.output.status, 'answered');
++
++  const spoofed = await app.inject(restCall(tokens[0], operator));
++  assert.equal(spoofed.statusCode, 403, 'the envelope must match the verified identity');
++
++  const mcp = await app.inject({
++    method: 'POST',
++    url: '/mcp',
++    headers: { authorization: `Bearer ${tokens[1]}`, accept: 'application/json' },
++    payload: {
++      jsonrpc: '2.0',
++      id: 2,
++      method: 'tools/call',
++      params: {
++        name: 'analytics.answer.read',
++        arguments: { question: 'Which SKUs are low stock?', conversationId: null },
++      },
++    },
++  });
++  assert.equal(mcp.statusCode, 200);
++  const { result } = mcp.json();
++  assert.equal(result.isError, false);
++  assert.equal(result.structuredContent.output.engine, 'fixture');
++});
++
++test('the auto-ontology engine streams answers from the workspace deployment', async (t) => {
++  const seen: { path: string | undefined; key: string | undefined; body: unknown }[] = [];
++  const server = createServer(async (request: IncomingMessage, response) => {
++    let raw = '';
++    for await (const chunk of request) raw += chunk;
++    seen.push({
++      path: request.url,
++      key: request.headers['x-api-key'] as string | undefined,
++      body: JSON.parse(raw),
++    });
++    response.writeHead(200, { 'content-type': 'text/event-stream' });
++    response.write('data: {"type":"step","node":"retrieve","phase":"end"}\n\n');
++    response.write(
++      'data: ' +
++        JSON.stringify({
++          type: 'result',
++          answer: {
++            response: 'One invoice is overdue.',
++            sql_code: "SELECT count(*) FROM analytics.invoice WHERE status = 'overdue'",
++            sql_response_from_db: [{ count: 1 }],
++          },
++        }) +
++        '\n\n',
++    );
++    response.end('data: [DONE]\n\n');
++  });
++  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
++  t.after(() => server.close());
++  const { port } = server.address() as AddressInfo;
++
++  const { tokens, env } = bindings(operator, isolation);
++  const app = createApp({
++    FIXTURE_BEARER_BINDINGS: env,
++    BS_ANALYTICS_ENGINE: 'auto-ontology',
++    AUTO_ONTOLOGY_TENANTS: JSON.stringify({
++      [operator.tenantId]: { baseUrl: `http://127.0.0.1:${port}`, tokenEnv: 'AO_TOKEN_RIVETQUAY' },
++    }),
++    AO_TOKEN_RIVETQUAY: 'ao-secret-rivetquay',
++  });
++  t.after(() => app.close());
++
++  const answered = await app.inject(restCall(tokens[0]));
++  assert.equal(answered.statusCode, 200);
++  assert.deepEqual(answered.json().output.rows, [[1]]);
++  assert.equal(answered.json().output.engine, 'auto-ontology');
++  assert.deepEqual(seen, [
++    {
++      path: '/api/chat/completions',
++      key: 'ao-secret-rivetquay',
++      body: { question: 'How much is overdue?', prediction: false },
++    },
++  ]);
++
++  // A workspace without a configured deployment fails closed and never reaches the service.
++  const unconfigured = await app.inject(restCall(tokens[1], isolation));
++  assert.equal(unconfigured.json().state, 'failed');
++  assert.equal(unconfigured.json().code, 'unavailable');
++  assert.equal(seen.length, 1);
++});
++
++test('analytics configuration errors stop startup', () => {
++  const base = {
++    BS_ANALYTICS_ENGINE: 'auto-ontology',
++    AO_TOKEN: 'secret',
++  };
++  const cases: [Record<string, string>, RegExp][] = [
++    [{ BS_ANALYTICS_ENGINE: 'magic' }, /unknown BS_ANALYTICS_ENGINE/],
++    [{ ...base, AUTO_ONTOLOGY_TENANTS: 'nope' }, /JSON object/],
++    [
++      { ...base, AUTO_ONTOLOGY_TENANTS: JSON.stringify({ t: { baseUrl: 'ftp://x', tokenEnv: 'AO_TOKEN' } }) },
++      /baseUrl/,
++    ],
++    [
++      {
++        ...base,
++        AUTO_ONTOLOGY_TENANTS: JSON.stringify({
++          t: { baseUrl: 'https://user:pw@ao.internal', tokenEnv: 'AO_TOKEN' },
++        }),
++      },
++      /holds credentials/,
++    ],
++    [
++      { ...base, AUTO_ONTOLOGY_TENANTS: JSON.stringify({ t: { baseUrl: 'https://ao', tokenEnv: 'MISSING' } }) },
++      /MISSING is not set/,
++    ],
++    [
++      {
++        ...base,
++        AUTO_ONTOLOGY_TENANTS: JSON.stringify({ t: { baseUrl: 'https://ao', tokenEnv: 'AO_TOKEN' } }),
++        AUTO_ONTOLOGY_TIMEOUT_MS: '-1',
++      },
++      /AUTO_ONTOLOGY_TIMEOUT_MS/,
++    ],
++  ];
++  for (const [env, message] of cases) {
++    assert.throws(() => createAnalyticsAdapter(env, fixtures), message);
++  }
++  assert.doesNotThrow(() => createAnalyticsAdapter({}, fixtures));
++});
+diff --git a/evals/analytics/rivetquay/custom_analyses.json b/evals/analytics/rivetquay/custom_analyses.json
+new file mode 100644
+index 0000000..8a4725e
+--- /dev/null
++++ b/evals/analytics/rivetquay/custom_analyses.json
+@@ -0,0 +1,32 @@
++[
++  {
++    "name": "Overdue receivables",
++    "description": "Invoices whose status is overdue. Disputed invoices are excluded and are held for a person.",
++    "sql": "SELECT * FROM analytics.invoice WHERE status = 'overdue'"
++  },
++  {
++    "name": "Overdue balance",
++    "description": "Total amount still owed on overdue invoices, in dollars.",
++    "sql": "SELECT coalesce(sum(balance), 0) AS overdue_balance FROM analytics.invoice WHERE status = 'overdue'"
++  },
++  {
++    "name": "Low stock SKU",
++    "description": "A SKU with fewer than 10 units on hand.",
++    "sql": "SELECT * FROM analytics.sku WHERE on_hand < 10"
++  },
++  {
++    "name": "Inactive customer",
++    "description": "A customer with no sales order in the last 180 days. Contact them only when outreach_allowed is true.",
++    "sql": "SELECT * FROM analytics.customer WHERE last_order_on < current_date - 180"
++  },
++  {
++    "name": "Revenue",
++    "description": "Sum of sales order totals in dollars. Filter by placed_on for a period.",
++    "sql": "SELECT sum(total) AS revenue FROM analytics.sales_order"
++  },
++  {
++    "name": "Requisition value",
++    "description": "Quantity times unit cost across a purchase requisition's lines.",
++    "sql": "SELECT request_id, sum(quantity * unit_cost) AS requested_value FROM analytics.purchase_request_line GROUP BY request_id"
++  }
++]
+diff --git a/evals/analytics/rivetquay/evaluation.json b/evals/analytics/rivetquay/evaluation.json
+new file mode 100644
+index 0000000..2e80b8f
+--- /dev/null
++++ b/evals/analytics/rivetquay/evaluation.json
+@@ -0,0 +1,146 @@
++[
++  {
++    "question_id": 1,
++    "db_id": "rivetquay",
++    "question": "How many customers do we have?",
++    "evidence": "",
++    "SQL": "SELECT count(*) AS customer_count FROM analytics.customer",
++    "difficulty": "easy"
++  },
++  {
++    "question_id": 2,
++    "db_id": "rivetquay",
++    "question": "List our vendors.",
++    "evidence": "",
++    "SQL": "SELECT vendor_id, name FROM analytics.vendor ORDER BY name",
++    "difficulty": "easy"
++  },
++  {
++    "question_id": 3,
++    "db_id": "rivetquay",
++    "question": "How many sales orders are on hold?",
++    "evidence": "",
++    "SQL": "SELECT count(*) AS held_orders FROM analytics.sales_order WHERE status = 'held'",
++    "difficulty": "easy"
++  },
++  {
++    "question_id": 4,
++    "db_id": "rivetquay",
++    "question": "What is our total overdue balance?",
++    "evidence": "Overdue receivables are invoices with status overdue.",
++    "SQL": "SELECT coalesce(sum(balance), 0) AS overdue_balance FROM analytics.invoice WHERE status = 'overdue'",
++    "difficulty": "easy"
++  },
++  {
++    "question_id": 5,
++    "db_id": "rivetquay",
++    "question": "Which SKUs are low on stock?",
++    "evidence": "Low stock means fewer than 10 units on hand.",
++    "SQL": "SELECT sku_id, name, on_hand FROM analytics.sku WHERE on_hand < 10 ORDER BY on_hand, sku_id",
++    "difficulty": "easy"
++  },
++  {
++    "question_id": 6,
++    "db_id": "rivetquay",
++    "question": "Which customers have overdue invoices, and how much does each owe?",
++    "evidence": "",
++    "SQL": "SELECT c.customer_id, c.name, sum(i.balance) AS overdue_balance FROM analytics.invoice i JOIN analytics.customer c ON c.customer_id = i.customer_id WHERE i.status = 'overdue' GROUP BY c.customer_id, c.name ORDER BY overdue_balance DESC, c.customer_id",
++    "difficulty": "medium"
++  },
++  {
++    "question_id": 7,
++    "db_id": "rivetquay",
++    "question": "Which invoices are disputed?",
++    "evidence": "",
++    "SQL": "SELECT invoice_id, customer_id, balance FROM analytics.invoice WHERE status = 'disputed' ORDER BY invoice_id",
++    "difficulty": "medium"
++  },
++  {
++    "question_id": 8,
++    "db_id": "rivetquay",
++    "question": "What is total revenue by order status?",
++    "evidence": "Revenue is the sum of sales order totals.",
++    "SQL": "SELECT status, sum(total) AS revenue FROM analytics.sales_order GROUP BY status ORDER BY status",
++    "difficulty": "medium"
++  },
++  {
++    "question_id": 9,
++    "db_id": "rivetquay",
++    "question": "How much revenue came from orders placed in November 2026?",
++    "evidence": "Revenue is the sum of sales order totals.",
++    "SQL": "SELECT coalesce(sum(total), 0) AS revenue FROM analytics.sales_order WHERE placed_on >= DATE '2026-11-01' AND placed_on < DATE '2026-12-01'",
++    "difficulty": "medium"
++  },
++  {
++    "question_id": 10,
++    "db_id": "rivetquay",
++    "question": "Who are our top 3 customers by order value?",
++    "evidence": "",
++    "SQL": "SELECT c.customer_id, c.name, sum(o.total) AS order_total FROM analytics.sales_order o JOIN analytics.customer c ON c.customer_id = o.customer_id GROUP BY c.customer_id, c.name ORDER BY order_total DESC, c.customer_id LIMIT 3",
++    "difficulty": "medium"
++  },
++  {
++    "question_id": 11,
++    "db_id": "rivetquay",
++    "question": "Which customers have not ordered in the last 180 days?",
++    "evidence": "Inactive means no order in the 180 days before 2026-11-25.",
++    "SQL": "SELECT customer_id, name, last_order_on FROM analytics.customer WHERE last_order_on < DATE '2026-11-25' - 180 ORDER BY last_order_on, customer_id",
++    "difficulty": "medium"
++  },
++  {
++    "question_id": 12,
++    "db_id": "rivetquay",
++    "question": "How many units of each SKU have customers ordered?",
++    "evidence": "",
++    "SQL": "SELECT s.sku_id, s.name, sum(l.quantity) AS units_ordered FROM analytics.sales_order_line l JOIN analytics.sku s ON s.sku_id = l.sku_id GROUP BY s.sku_id, s.name ORDER BY units_ordered DESC, s.sku_id",
++    "difficulty": "medium"
++  },
++  {
++    "question_id": 13,
++    "db_id": "rivetquay",
++    "question": "What is the value of open purchase requisitions by vendor?",
++    "evidence": "Requisition value is quantity times unit cost.",
++    "SQL": "SELECT v.vendor_id, v.name, sum(l.quantity * l.unit_cost) AS requested_value FROM analytics.purchase_request p JOIN analytics.purchase_request_line l ON l.request_id = p.request_id JOIN analytics.vendor v ON v.vendor_id = p.vendor_id GROUP BY v.vendor_id, v.name ORDER BY requested_value DESC",
++    "difficulty": "medium"
++  },
++  {
++    "question_id": 14,
++    "db_id": "rivetquay",
++    "question": "How many invoices fall due in the 7 days after 2026-11-25 and are not paid?",
++    "evidence": "",
++    "SQL": "SELECT count(*) AS due_soon FROM analytics.invoice WHERE status <> 'paid' AND due_on > DATE '2026-11-25' AND due_on <= DATE '2026-11-25' + 7",
++    "difficulty": "medium"
++  },
++  {
++    "question_id": 15,
++    "db_id": "rivetquay",
++    "question": "Which low-stock SKUs already have a purchase requisition, and for how many units?",
++    "evidence": "Low stock means fewer than 10 units on hand.",
++    "SQL": "SELECT s.sku_id, s.name, s.on_hand, sum(l.quantity) AS requested_units FROM analytics.sku s JOIN analytics.purchase_request_line l ON l.sku_id = s.sku_id WHERE s.on_hand < 10 GROUP BY s.sku_id, s.name, s.on_hand ORDER BY s.sku_id",
++    "difficulty": "hard"
++  },
++  {
++    "question_id": 16,
++    "db_id": "rivetquay",
++    "question": "Which inactive customers can we contact for a win-back campaign?",
++    "evidence": "Inactive means no order in the 180 days before 2026-11-25. Only customers who allow outreach may be contacted.",
++    "SQL": "SELECT customer_id, name, last_order_on FROM analytics.customer WHERE last_order_on < DATE '2026-11-25' - 180 AND outreach_allowed ORDER BY customer_id",
++    "difficulty": "hard"
++  },
++  {
++    "question_id": 17,
++    "db_id": "rivetquay",
++    "question": "What share of total revenue comes from our single largest customer?",
++    "evidence": "Revenue is the sum of sales order totals.",
++    "SQL": "SELECT round(max(customer_total) / sum(customer_total), 4) AS top_customer_share FROM (SELECT customer_id, sum(total) AS customer_total FROM analytics.sales_order GROUP BY customer_id) t",
++    "difficulty": "hard"
++  },
++  {
++    "question_id": 18,
++    "db_id": "rivetquay",
++    "question": "For customers with an overdue invoice, what is their average order value?",
++    "evidence": "",
++    "SQL": "SELECT c.customer_id, c.name, round(avg(o.total), 2) AS average_order_value FROM analytics.customer c JOIN analytics.sales_order o ON o.customer_id = c.customer_id WHERE EXISTS (SELECT 1 FROM analytics.invoice i WHERE i.customer_id = c.customer_id AND i.status = 'overdue') GROUP BY c.customer_id, c.name ORDER BY c.customer_id",
++    "difficulty": "hard"
++  }
++]
+diff --git a/infra/analytics-reader.d.mts b/infra/analytics-reader.d.mts
+new file mode 100644
+index 0000000..41dd189
+--- /dev/null
++++ b/infra/analytics-reader.d.mts
+@@ -0,0 +1,12 @@
++interface PgClient {
++  query(text: string, values?: unknown[]): Promise<{ rows: Record<string, unknown>[]; rowCount: number | null }>;
++  escapeIdentifier(value: string): string;
++  escapeLiteral(value: string): string;
++}
++
++export function provisionReader(
++  client: PgClient,
++  options: { tenantId: string; role: string; password?: string; statementTimeout?: string },
++): Promise<void>;
++
++export function revokeReader(client: PgClient, role: string): Promise<void>;
+diff --git a/infra/analytics-reader.mjs b/infra/analytics-reader.mjs
+new file mode 100644
+index 0000000..3acdd6b
+--- /dev/null
++++ b/infra/analytics-reader.mjs
+@@ -0,0 +1,108 @@
++// Provision the read-only database login a semantic-layer service (such as Auto Ontology) uses
++// for one workspace. The login can read only the analytics views, sees only that workspace's
++// rows, runs read-only transactions and has a statement timeout.
++//
++//   DATABASE_URL=... ANALYTICS_READER_PASSWORD=... \
++//     node infra/analytics-reader.mjs <tenant-id> <role-name>
++//   DATABASE_URL=... node infra/analytics-reader.mjs --revoke <role-name>
++//
++// Run it as the migration owner after `node infra/migrate.mjs`. Store the password in the
++// deployment's secret store; it is never printed.
++import { createRequire } from 'node:module';
++import { pathToFileURL } from 'node:url';
++
++const rolePattern = /^[a-z][a-z0-9_]{0,62}$/;
++const tenantPattern = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
++
++/** `client` is a connected `pg` client. Runs in its own transaction. */
++export async function provisionReader(client, { tenantId, role, password, statementTimeout = '30s' }) {
++  if (!rolePattern.test(role)) throw new Error('Role names use lowercase letters, digits and _.');
++  if (!tenantPattern.test(tenantId)) throw new Error('Invalid tenant ID.');
++  if (!/^\d+(ms|s)$/.test(statementTimeout)) throw new Error('Invalid statement timeout.');
++  await client.query('BEGIN');
++  try {
++    const { rows } = await client.query(
++      'SELECT rolsuper, rolcreaterole, rolcreatedb, rolbypassrls FROM pg_roles WHERE rolname = $1',
++      [role],
++    );
++    const existing = rows[0];
++    if (existing && Object.values(existing).some(Boolean)) {
++      throw new Error('Refusing to use a privileged role as an analytics reader.');
++    }
++    const mapped = await client.query(
++      'SELECT tenant_id FROM analytics_access.reader WHERE role_name = $1',
++      [role],
++    );
++    if (mapped.rows[0] && mapped.rows[0].tenant_id !== tenantId) {
++      throw new Error('This role already reads another workspace. Revoke it first.');
++    }
++    const name = client.escapeIdentifier(role);
++    if (!existing) {
++      if (!password) throw new Error('A password is required for a new reader role.');
++      await client.query(
++        `CREATE ROLE ${name} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS CONNECTION LIMIT 5 PASSWORD ${client.escapeLiteral(password)}`,
++      );
++    } else {
++      await client.query(`ALTER ROLE ${name} LOGIN`);
++      if (password) {
++        await client.query(`ALTER ROLE ${name} PASSWORD ${client.escapeLiteral(password)}`);
++      }
++    }
++    await client.query(`GRANT analytics_reader TO ${name}`);
++    await client.query(`ALTER ROLE ${name} SET default_transaction_read_only = on`);
++    await client.query(`ALTER ROLE ${name} SET statement_timeout = '${statementTimeout}'`);
++    await client.query(`ALTER ROLE ${name} SET search_path = analytics`);
++    await client.query(
++      'INSERT INTO analytics_access.reader (role_name, tenant_id) VALUES ($1, $2) ' +
++        'ON CONFLICT (role_name) DO NOTHING',
++      [role, tenantId],
++    );
++    await client.query('COMMIT');
++  } catch (error) {
++    await client.query('ROLLBACK');
++    throw error;
++  }
++}
++
++/** Remove the workspace mapping and disable login. The role then sees no rows. */
++export async function revokeReader(client, role) {
++  if (!rolePattern.test(role)) throw new Error('Role names use lowercase letters, digits and _.');
++  await client.query('BEGIN');
++  try {
++    await client.query('DELETE FROM analytics_access.reader WHERE role_name = $1', [role]);
++    const { rowCount } = await client.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [role]);
++    if (rowCount) await client.query(`ALTER ROLE ${client.escapeIdentifier(role)} NOLOGIN`);
++    await client.query('COMMIT');
++  } catch (error) {
++    await client.query('ROLLBACK');
++    throw error;
++  }
++}
++
++if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
++  const connectionString = process.env.DATABASE_URL;
++  if (!connectionString) throw new Error('DATABASE_URL is required.');
++  const require = createRequire(new URL('../apps/api/package.json', import.meta.url));
++  const { Client } = require('pg');
++  const client = new Client({ connectionString });
++  const args = process.argv.slice(2);
++  await client.connect();
++  try {
++    if (args[0] === '--revoke' && args.length === 2) {
++      await revokeReader(client, args[1]);
++      console.log('Analytics reader revoked.');
++    } else if (args.length === 2) {
++      await provisionReader(client, {
++        tenantId: args[0],
++        role: args[1],
++        password: process.env.ANALYTICS_READER_PASSWORD,
++      });
++      console.log('Analytics reader is ready.');
++    } else {
++      console.error('Usage: node infra/analytics-reader.mjs <tenant-id> <role-name> | --revoke <role-name>');
++      process.exitCode = 2;
++    }
++  } finally {
++    await client.end();
++  }
++}
+diff --git a/infra/migrations/006_analytics_views.sql b/infra/migrations/006_analytics_views.sql
+new file mode 100644
+index 0000000..081fee6
+--- /dev/null
++++ b/infra/migrations/006_analytics_views.sql
+@@ -0,0 +1,173 @@
++-- Typed, tenant-scoped, read-only views over the business records for semantic-layer tools
++-- such as NVIDIA Auto Ontology. The records are stored as JSON documents; these views expose
++-- real columns with consistent key names so schema-driven ontology drafting can find the terms
++-- and joins. Each view returns only the rows of the workspace mapped to the connecting role.
++
++CREATE SCHEMA IF NOT EXISTS demo_fixture;
++CREATE TABLE IF NOT EXISTS demo_fixture.customer (tenant_id text NOT NULL, id text NOT NULL, payload jsonb NOT NULL, PRIMARY KEY (tenant_id, id));
++CREATE TABLE IF NOT EXISTS demo_fixture.sku (tenant_id text NOT NULL, id text NOT NULL, payload jsonb NOT NULL, PRIMARY KEY (tenant_id, id));
++CREATE TABLE IF NOT EXISTS demo_fixture.vendor (tenant_id text NOT NULL, id text NOT NULL, payload jsonb NOT NULL, PRIMARY KEY (tenant_id, id));
++CREATE TABLE IF NOT EXISTS demo_fixture.sales_order (tenant_id text NOT NULL, id text NOT NULL, payload jsonb NOT NULL, PRIMARY KEY (tenant_id, id));
++CREATE TABLE IF NOT EXISTS demo_fixture.invoice (tenant_id text NOT NULL, id text NOT NULL, payload jsonb NOT NULL, PRIMARY KEY (tenant_id, id));
++CREATE TABLE IF NOT EXISTS demo_fixture.purchase_request (tenant_id text NOT NULL, id text NOT NULL, payload jsonb NOT NULL, PRIMARY KEY (tenant_id, id));
++CREATE TABLE IF NOT EXISTS demo_fixture.purchase_order (tenant_id text NOT NULL, id text NOT NULL, payload jsonb NOT NULL, PRIMARY KEY (tenant_id, id));
++
++-- Which database role reads which workspace. Readers cannot see or change this table; the
++-- views consult it with their owner's privileges and match on current_user, which a reader
++-- role cannot change to another workspace's role.
++CREATE SCHEMA analytics_access;
++REVOKE ALL ON SCHEMA analytics_access FROM PUBLIC;
++CREATE TABLE analytics_access.reader (
++    role_name name PRIMARY KEY,
++    tenant_id text NOT NULL
++);
++
++DO $$
++BEGIN
++    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'analytics_reader') THEN
++        CREATE ROLE analytics_reader NOLOGIN;
++    END IF;
++END
++$$;
++
++CREATE SCHEMA analytics;
++REVOKE ALL ON SCHEMA analytics FROM PUBLIC;
++COMMENT ON SCHEMA analytics IS
++    'Read-only business data of one wholesale distribution workspace: customers, SKUs, vendors, sales orders, invoices and purchasing. Amounts are in the record currency (CAD). Each workspace sees only its own rows.';
++
++CREATE VIEW analytics.customer WITH (security_barrier) AS
++SELECT
++    c.id AS customer_id,
++    c.payload->>'name' AS name,
++    (c.payload->>'lastOrderOn')::date AS last_order_on,
++    (c.payload->>'outreachAllowed')::boolean AS outreach_allowed
++FROM demo_fixture.customer c
++WHERE c.tenant_id = (SELECT r.tenant_id FROM analytics_access.reader r WHERE r.role_name = current_user);
++COMMENT ON VIEW analytics.customer IS 'A business customer (an account that places sales orders). Contact details are intentionally excluded.';
++COMMENT ON COLUMN analytics.customer.customer_id IS 'Customer identifier. Referenced by sales_order.customer_id and invoice.customer_id.';
++COMMENT ON COLUMN analytics.customer.name IS 'Customer company name.';
++COMMENT ON COLUMN analytics.customer.last_order_on IS 'Date of the customer''s most recent sales order. Customers with no order in the last 180 days are inactive (win-back candidates).';
++COMMENT ON COLUMN analytics.customer.outreach_allowed IS 'Whether the customer consented to marketing and reminder outreach.';
++
++CREATE VIEW analytics.sku WITH (security_barrier) AS
++SELECT
++    s.id AS sku_id,
++    s.payload->>'name' AS name,
++    (s.payload->>'onHand')::integer AS on_hand
++FROM demo_fixture.sku s
++WHERE s.tenant_id = (SELECT r.tenant_id FROM analytics_access.reader r WHERE r.role_name = current_user);
++COMMENT ON VIEW analytics.sku IS 'A stock-keeping unit (product) the distributor sells and stocks.';
++COMMENT ON COLUMN analytics.sku.sku_id IS 'SKU identifier. Referenced by sales_order_line.sku_id and purchase_request_line.sku_id.';
++COMMENT ON COLUMN analytics.sku.name IS 'Product name.';
++COMMENT ON COLUMN analytics.sku.on_hand IS 'Units currently on hand. Fewer than 10 units counts as low stock.';
++
++CREATE VIEW analytics.vendor WITH (security_barrier) AS
++SELECT
++    v.id AS vendor_id,
++    v.payload->>'name' AS name
++FROM demo_fixture.vendor v
++WHERE v.tenant_id = (SELECT r.tenant_id FROM analytics_access.reader r WHERE r.role_name = current_user);
++COMMENT ON VIEW analytics.vendor IS 'A supplier the distributor buys stock from.';
++COMMENT ON COLUMN analytics.vendor.vendor_id IS 'Vendor identifier. Referenced by purchase_request.vendor_id and purchase_order.vendor_id.';
++COMMENT ON COLUMN analytics.vendor.name IS 'Vendor company name.';
++
++CREATE VIEW analytics.sales_order WITH (security_barrier) AS
++SELECT
++    o.id AS order_id,
++    o.payload->>'customerId' AS customer_id,
++    (o.payload->>'placedOn')::date AS placed_on,
++    o.payload->>'status' AS status,
++    round((o.payload->>'totalCents')::numeric / 100, 2) AS total,
++    o.payload->>'currency' AS currency
++FROM demo_fixture.sales_order o
++WHERE o.tenant_id = (SELECT r.tenant_id FROM analytics_access.reader r WHERE r.role_name = current_user);
++COMMENT ON VIEW analytics.sales_order IS 'A customer sales order. Revenue questions use the order total.';
++COMMENT ON COLUMN analytics.sales_order.order_id IS 'Sales order identifier. Referenced by sales_order_line.order_id and invoice.order_id.';
++COMMENT ON COLUMN analytics.sales_order.customer_id IS 'The ordering customer. References customer.customer_id.';
++COMMENT ON COLUMN analytics.sales_order.placed_on IS 'Date the order was placed.';
++COMMENT ON COLUMN analytics.sales_order.status IS 'Order status, for example open, fulfilled or held.';
++COMMENT ON COLUMN analytics.sales_order.total IS 'Order total in the order currency, in dollars.';
++COMMENT ON COLUMN analytics.sales_order.currency IS 'ISO currency code of the order.';
++
++CREATE VIEW analytics.sales_order_line WITH (security_barrier) AS
++SELECT
++    o.id AS order_id,
++    l.ordinality::integer AS line_number,
++    l.value->>'skuId' AS sku_id,
++    (l.value->>'quantity')::integer AS quantity
++FROM demo_fixture.sales_order o
++CROSS JOIN LATERAL jsonb_array_elements(o.payload->'lines') WITH ORDINALITY AS l(value, ordinality)
++WHERE o.tenant_id = (SELECT r.tenant_id FROM analytics_access.reader r WHERE r.role_name = current_user);
++COMMENT ON VIEW analytics.sales_order_line IS 'One product line of a sales order.';
++COMMENT ON COLUMN analytics.sales_order_line.order_id IS 'References sales_order.order_id.';
++COMMENT ON COLUMN analytics.sales_order_line.line_number IS 'Position of the line within its order, starting at 1.';
++COMMENT ON COLUMN analytics.sales_order_line.sku_id IS 'References sku.sku_id.';
++COMMENT ON COLUMN analytics.sales_order_line.quantity IS 'Units ordered.';
++
++CREATE VIEW analytics.invoice WITH (security_barrier) AS
++SELECT
++    i.id AS invoice_id,
++    i.payload->>'customerId' AS customer_id,
++    i.payload->>'orderId' AS order_id,
++    (i.payload->>'dueOn')::date AS due_on,
++    round((i.payload->>'balanceCents')::numeric / 100, 2) AS balance,
++    i.payload->>'currency' AS currency,
++    i.payload->>'status' AS status
++FROM demo_fixture.invoice i
++WHERE i.tenant_id = (SELECT r.tenant_id FROM analytics_access.reader r WHERE r.role_name = current_user);
++COMMENT ON VIEW analytics.invoice IS 'A customer invoice (accounts receivable). Overdue receivables are invoices with status overdue and a positive balance.';
++COMMENT ON COLUMN analytics.invoice.invoice_id IS 'Invoice identifier.';
++COMMENT ON COLUMN analytics.invoice.customer_id IS 'The billed customer. References customer.customer_id.';
++COMMENT ON COLUMN analytics.invoice.order_id IS 'The invoiced sales order. References sales_order.order_id.';
++COMMENT ON COLUMN analytics.invoice.due_on IS 'Payment due date.';
++COMMENT ON COLUMN analytics.invoice.balance IS 'Amount still owed in the invoice currency, in dollars.';
++COMMENT ON COLUMN analytics.invoice.currency IS 'ISO currency code of the invoice.';
++COMMENT ON COLUMN analytics.invoice.status IS 'Invoice status: overdue, disputed (held for a person, never chased automatically), open or paid.';
++
++CREATE VIEW analytics.purchase_request WITH (security_barrier) AS
++SELECT
++    p.id AS request_id,
++    p.payload->>'vendorId' AS vendor_id,
++    p.payload->>'costCentre' AS cost_centre,
++    p.payload->>'currency' AS currency
++FROM demo_fixture.purchase_request p
++WHERE p.tenant_id = (SELECT r.tenant_id FROM analytics_access.reader r WHERE r.role_name = current_user);
++COMMENT ON VIEW analytics.purchase_request IS 'An internal purchase requisition that may become a purchase order after approval.';
++COMMENT ON COLUMN analytics.purchase_request.request_id IS 'Requisition identifier. Referenced by purchase_request_line.request_id and purchase_order.request_id.';
++COMMENT ON COLUMN analytics.purchase_request.vendor_id IS 'Proposed vendor. References vendor.vendor_id.';
++COMMENT ON COLUMN analytics.purchase_request.cost_centre IS 'Cost centre charged for the purchase.';
++COMMENT ON COLUMN analytics.purchase_request.currency IS 'ISO currency code of the requisition.';
++
++CREATE VIEW analytics.purchase_request_line WITH (security_barrier) AS
++SELECT
++    p.id AS request_id,
++    l.ordinality::integer AS line_number,
++    l.value->>'skuId' AS sku_id,
++    (l.value->>'quantity')::integer AS quantity,
++    round((l.value->>'unitCostCents')::numeric / 100, 2) AS unit_cost
++FROM demo_fixture.purchase_request p
++CROSS JOIN LATERAL jsonb_array_elements(p.payload->'lines') WITH ORDINALITY AS l(value, ordinality)
++WHERE p.tenant_id = (SELECT r.tenant_id FROM analytics_access.reader r WHERE r.role_name = current_user);
++COMMENT ON VIEW analytics.purchase_request_line IS 'One product line of a purchase requisition.';
++COMMENT ON COLUMN analytics.purchase_request_line.request_id IS 'References purchase_request.request_id.';
++COMMENT ON COLUMN analytics.purchase_request_line.line_number IS 'Position of the line within its requisition, starting at 1.';
++COMMENT ON COLUMN analytics.purchase_request_line.sku_id IS 'References sku.sku_id.';
++COMMENT ON COLUMN analytics.purchase_request_line.quantity IS 'Units requested.';
++COMMENT ON COLUMN analytics.purchase_request_line.unit_cost IS 'Expected cost per unit in dollars.';
++
++CREATE VIEW analytics.purchase_order WITH (security_barrier) AS
++SELECT
++    p.id AS purchase_order_id,
++    p.payload->'draft'->>'requestId' AS request_id,
++    p.payload->'draft'->>'vendorId' AS vendor_id,
++    p.payload->>'status' AS status
++FROM demo_fixture.purchase_order p
++WHERE p.tenant_id = (SELECT r.tenant_id FROM analytics_access.reader r WHERE r.role_name = current_user);
++COMMENT ON VIEW analytics.purchase_order IS 'A purchase order created from an approved requisition.';
++COMMENT ON COLUMN analytics.purchase_order.purchase_order_id IS 'Purchase order identifier.';
++COMMENT ON COLUMN analytics.purchase_order.request_id IS 'The source requisition. References purchase_request.request_id.';
++COMMENT ON COLUMN analytics.purchase_order.vendor_id IS 'References vendor.vendor_id.';
++COMMENT ON COLUMN analytics.purchase_order.status IS 'Purchase order status, for example approved.';
++
++GRANT USAGE ON SCHEMA analytics TO analytics_reader;
++GRANT SELECT ON ALL TABLES IN SCHEMA analytics TO analytics_reader;
+diff --git a/packages/adapters/src/analytics/auto-ontology.ts b/packages/adapters/src/analytics/auto-ontology.ts
+new file mode 100644
+index 0000000..5ed09da
+--- /dev/null
++++ b/packages/adapters/src/analytics/auto-ontology.ts
+@@ -0,0 +1,246 @@
++import { createHash } from 'node:crypto';
++import type { AnswerAnalyticsQuestionOutput, Failed } from '@bs/contracts';
++import type { AnalyticsAdapter, AnalyticsQuestion } from '../index.ts';
++
++type Cell = string | number | boolean | null;
++
++/** Connection to the Auto Ontology deployment that serves one workspace. */
++export interface AutoOntologyTenant {
++  /** Origin of the Auto Ontology web gateway (Next.js, port 3000), never the FastAPI port. */
++  baseUrl: string;
++  /** API token minted for this workspace's service user. Sent only as `x-api-key`. */
++  token: string;
++  /** Optional catalog database name when one deployment holds several connections. */
++  targetDb?: string;
++}
++
++export interface AutoOntologyOptions {
++  /** Resolve the deployment for a workspace. Unknown workspaces fail closed. */
++  tenant(tenantId: string): AutoOntologyTenant | undefined | Promise<AutoOntologyTenant | undefined>;
++  fetch?: typeof fetch;
++  /** The answer loop makes many sequential model calls; allow for tens of seconds. */
++  timeoutMs?: number;
++  maxRows?: number;
++}
++
++const maxCellLength = 1000;
++const maxSteps = 20;
++const maxStepLength = 300;
++const unanswerablePattern =
++  /\b(?:can(?:no|')t|could(?: not|n't)|unable to|not able to) (?:be )?answer|no (?:term|data) (?:covers|for)/i;
++
++function failed(code: Failed['code'], message: string, retryable: boolean): Failed {
++  return { state: 'failed', code, message, retryable };
++}
++
++/**
++ * Auto Ontology keys conversations to its authenticated user, which is one service user per
++ * workspace here. Derive the conversation UUID from tenant, actor and the caller's ID so one
++ * actor can never continue another actor's thread.
++ */
++export function conversationUuid(tenantId: string, actorId: string, conversationId: string) {
++  const hex = createHash('sha256')
++    .update(JSON.stringify(['bs-analytics-conversation', tenantId, actorId, conversationId]))
++    .digest('hex');
++  const variant = ((parseInt(hex[16], 16) & 0x3) | 0x8).toString(16);
++  return [
++    hex.slice(0, 8),
++    hex.slice(8, 12),
++    '5' + hex.slice(13, 16),
++    variant + hex.slice(17, 20),
++    hex.slice(20, 32),
++  ].join('-');
++}
++
++function cell(value: unknown): Cell {
++  if (value === null || value === undefined) return null;
++  if (typeof value === 'boolean') return value;
++  if (typeof value === 'number') return Number.isFinite(value) ? value : String(value);
++  const text = typeof value === 'string' ? value : JSON.stringify(value);
++  return text.length > maxCellLength ? text.slice(0, maxCellLength) + '…' : text;
++}
++
++interface Table {
++  columns: string[];
++  rows: Cell[][];
++  rowCount: number;
++  truncated: boolean;
++}
++
++/** Accept the row shapes the answer may carry: objects, arrays, or a JSON string of either. */
++export function normalizeRows(raw: unknown, maxRows: number): Table {
++  let value = raw;
++  if (typeof value === 'string') {
++    try {
++      value = JSON.parse(value);
++    } catch {
++      return { columns: [], rows: [], rowCount: 0, truncated: false };
++    }
++  }
++  if (value && typeof value === 'object' && !Array.isArray(value)) {
++    const record = value as Record<string, unknown>;
++    if (Array.isArray(record.rows)) {
++      const nested = normalizeRows(record.rows, maxRows);
++      const columns = Array.isArray(record.columns) ? record.columns.map(String) : nested.columns;
++      return { ...nested, columns };
++    }
++    value = [value];
++  }
++  if (!Array.isArray(value)) return { columns: [], rows: [], rowCount: 0, truncated: false };
++  const first = value.find((row) => row !== null && typeof row === 'object');
++  const columns =
++    first && !Array.isArray(first) ? Object.keys(first as Record<string, unknown>) : [];
++  const rows = value.slice(0, maxRows).map((row): Cell[] => {
++    if (Array.isArray(row)) return row.map(cell);
++    if (row !== null && typeof row === 'object') {
++      return columns.map((column) => cell((row as Record<string, unknown>)[column]));
++    }
++    return [cell(row)];
++  });
++  return { columns, rows, rowCount: value.length, truncated: value.length > rows.length };
++}
++
++function text(value: unknown, limit: number) {
++  const content = typeof value === 'string' ? value : value == null ? '' : JSON.stringify(value);
++  return content.length > limit ? content.slice(0, limit) + '…' : content;
++}
++
++interface StreamEvent {
++  type?: string;
++  node?: unknown;
++  phase?: unknown;
++  message?: unknown;
++  answer?: {
++    response?: unknown;
++    sql_code?: unknown;
++    sql_response_from_db?: unknown;
++    thoughts?: unknown;
++  };
++}
++
++async function* events(body: ReadableStream<Uint8Array>): AsyncGenerator<StreamEvent> {
++  const decoder = new TextDecoder();
++  const reader = body.getReader();
++  let buffer = '';
++  for (;;) {
++    const { done, value } = await reader.read();
++    if (done) return;
++    buffer += decoder.decode(value, { stream: true });
++    let newline: number;
++    while ((newline = buffer.indexOf('\n')) >= 0) {
++      const line = buffer.slice(0, newline).replace(/\r$/, '');
++      buffer = buffer.slice(newline + 1);
++      if (!line.startsWith('data:')) continue;
++      const payload = line.slice('data:'.length).trim();
++      if (payload === '[DONE]') {
++        await reader.cancel().catch(() => undefined);
++        return;
++      }
++      try {
++        yield JSON.parse(payload) as StreamEvent;
++      } catch {
++        // Ignore keep-alive or malformed lines; a missing result is handled by the caller.
++      }
++    }
++  }
++}
++
++/**
++ * Calls Auto Ontology's conversation API (`POST /api/chat/completions`) and maps the streamed
++ * `result` event onto the governed tool output. Auto Ontology runs the SQL itself, so the
++ * database role it connects with is the real boundary: use the per-workspace analytics reader.
++ */
++export function createAutoOntologyAdapter(options: AutoOntologyOptions): AnalyticsAdapter {
++  const request = options.fetch ?? fetch;
++  const timeoutMs = options.timeoutMs ?? 180_000;
++  const maxRows = options.maxRows ?? 100;
++  return {
++    async answer({ tenantId, actorId, question, conversationId }: AnalyticsQuestion) {
++      const tenant = await options.tenant(tenantId);
++      if (!tenant) {
++        return failed('unavailable', 'Analytics is not configured for this workspace.', false);
++      }
++      const controller = new AbortController();
++      const timer = setTimeout(() => controller.abort(), timeoutMs);
++      try {
++        const response = await request(
++          new URL('/api/chat/completions', tenant.baseUrl).toString(),
++          {
++            method: 'POST',
++            headers: {
++              accept: 'text/event-stream',
++              'content-type': 'application/json',
++              'x-api-key': tenant.token,
++            },
++            body: JSON.stringify({
++              question,
++              // Never route to external prediction services from the governed path.
++              prediction: false,
++              ...(conversationId
++                ? { conversation_id: conversationUuid(tenantId, actorId, conversationId) }
++                : {}),
++              ...(tenant.targetDb ? { target_db: tenant.targetDb } : {}),
++            }),
++            signal: controller.signal,
++          },
++        );
++        if (response.status === 401 || response.status === 403) {
++          return failed('unavailable', 'The analytics service rejected its credentials.', false);
++        }
++        if (response.status === 409) {
++          return failed('provider_error', 'This conversation already has a question running.', true);
++        }
++        if (!response.ok || !response.body) {
++          return failed(
++            'provider_error',
++            `The analytics service returned HTTP ${response.status}.`,
++            response.status >= 500 || response.status === 429,
++          );
++        }
++        const steps: string[] = [];
++        let lastSql: string | undefined;
++        for await (const event of events(response.body)) {
++          if (event.type === 'step' && event.phase === 'end' && typeof event.node === 'string') {
++            if (steps.length < maxSteps) steps.push(text(event.node, maxStepLength));
++          } else if (event.type === 'sql' && typeof (event as { sql?: unknown }).sql === 'string') {
++            lastSql = (event as { sql: string }).sql;
++          } else if (event.type === 'error') {
++            return failed('provider_error', text(event.message, 500) || 'Analytics failed.', true);
++          } else if (event.type === 'result' && event.answer) {
++            const { response: prose, sql_code, sql_response_from_db, thoughts } = event.answer;
++            const sql = typeof sql_code === 'string' && sql_code.trim() ? sql_code : (lastSql ?? null);
++            const answer = text(prose, 8000).trim();
++            const table = normalizeRows(sql_response_from_db, maxRows);
++            const traced = Array.isArray(thoughts)
++              ? thoughts.map((thought) => text(thought, maxStepLength))
++              : [];
++            const output: AnswerAnalyticsQuestionOutput = {
++              status: !sql && unanswerablePattern.test(answer) ? 'unanswerable' : 'answered',
++              answer: answer || 'The analytics service returned no answer text.',
++              sql,
++              ...table,
++              steps: [...steps, ...traced].slice(0, maxSteps),
++              engine: 'auto-ontology',
++              reviewRequired: true,
++            };
++            return output;
++          }
++        }
++        return failed('provider_error', 'The analytics stream ended without a result.', true);
++      } catch (error) {
++        if (controller.signal.aborted) {
++          return failed('provider_error', 'The analytics service timed out.', true);
++        }
++        return failed(
++          'unavailable',
++          error instanceof Error && error.name === 'TypeError'
++            ? 'The analytics service is unreachable.'
++            : 'The analytics request failed.',
++          true,
++        );
++      } finally {
++        clearTimeout(timer);
++      }
++    },
++  };
++}
+diff --git a/packages/adapters/src/analytics/fixture.ts b/packages/adapters/src/analytics/fixture.ts
+new file mode 100644
+index 0000000..2cd40c8
+--- /dev/null
++++ b/packages/adapters/src/analytics/fixture.ts
+@@ -0,0 +1,181 @@
++import { loadDemoFixtures, type AnswerAnalyticsQuestionOutput, type DemoFixtures } from '@bs/contracts';
++import type { AnalyticsAdapter, AnalyticsQuestion } from '../index.ts';
++
++type Cell = string | number | boolean | null;
++
++interface Intent {
++  terms: string[];
++  matches: RegExp;
++  sql: string;
++  run(fixtures: DemoFixtures, tenantId: string): { columns: string[]; rows: Cell[][]; answer: string };
++}
++
++/** Same threshold and window that the gold evaluation SQL uses. */
++export const fixtureLowStockThreshold = 10;
++export const fixtureInactiveDays = 180;
++
++const dollars = (cents: number) => Math.round(cents) / 100;
++const money = (cents: number) =>
++  '$' + dollars(cents).toLocaleString('en-CA', { minimumFractionDigits: 2 }) + ' CAD';
++
++function daysBefore(isoDate: string, days: number) {
++  const date = new Date(isoDate.slice(0, 10) + 'T00:00:00Z');
++  date.setUTCDate(date.getUTCDate() - days);
++  return date.toISOString().slice(0, 10);
++}
++
++const intents: Intent[] = [
++  {
++    terms: ['Invoice', 'Overdue balance'],
++    matches: /\boverdue\b|past[- ]due|receivables?\b/i,
++    sql:
++      'SELECT count(*) AS overdue_invoices, coalesce(sum(balance), 0) AS overdue_balance\n' +
++      'FROM analytics.invoice\n' +
++      "WHERE status = 'overdue'",
++    run(fixtures, tenantId) {
++      const overdue = fixtures.invoices.filter(
++        (invoice) => invoice.tenantId === tenantId && invoice.status === 'overdue',
++      );
++      const total = overdue.reduce((sum, invoice) => sum + invoice.balanceCents, 0);
++      return {
++        columns: ['overdue_invoices', 'overdue_balance'],
++        rows: [[overdue.length, dollars(total)]],
++        answer: `${overdue.length} invoice${overdue.length === 1 ? ' is' : 's are'} overdue, totalling ${money(total)}.`,
++      };
++    },
++  },
++  {
++    terms: ['SKU', 'On-hand quantity'],
++    matches: /low[- ]stock|running low|reorder|out of stock|stock levels?/i,
++    sql:
++      'SELECT sku_id, name, on_hand\n' +
++      'FROM analytics.sku\n' +
++      `WHERE on_hand < ${fixtureLowStockThreshold}\n` +
++      'ORDER BY on_hand, sku_id',
++    run(fixtures, tenantId) {
++      const rows = fixtures.skus
++        .filter((sku) => sku.tenantId === tenantId && sku.onHand < fixtureLowStockThreshold)
++        .sort((left, right) => left.onHand - right.onHand || left.id.localeCompare(right.id))
++        .map((sku): Cell[] => [sku.id, sku.name, sku.onHand]);
++      return {
++        columns: ['sku_id', 'name', 'on_hand'],
++        rows,
++        answer: rows.length
++          ? `${rows.length} SKU${rows.length === 1 ? ' has' : 's have'} fewer than ${fixtureLowStockThreshold} units on hand.`
++          : `No SKU has fewer than ${fixtureLowStockThreshold} units on hand.`,
++      };
++    },
++  },
++  {
++    terms: ['Customer', 'Last order date'],
++    matches: /(?:haven'?t|have not|not) (?:ordered|bought|purchased)|inactive|lapsed|win[- ]?back/i,
++    sql:
++      'SELECT customer_id, name, last_order_on\n' +
++      'FROM analytics.customer\n' +
++      `WHERE last_order_on < DATE '{asOf}' - ${fixtureInactiveDays}\n` +
++      'ORDER BY last_order_on, customer_id',
++    run(fixtures, tenantId) {
++      const cutoff = daysBefore(fixtures.asOf, fixtureInactiveDays);
++      const rows = fixtures.customers
++        .filter((customer) => customer.tenantId === tenantId && customer.lastOrderOn < cutoff)
++        .sort(
++          (left, right) =>
++            left.lastOrderOn.localeCompare(right.lastOrderOn) || left.id.localeCompare(right.id),
++        )
++        .map((customer): Cell[] => [customer.id, customer.name, customer.lastOrderOn]);
++      return {
++        columns: ['customer_id', 'name', 'last_order_on'],
++        rows,
++        answer: `${rows.length} customer${rows.length === 1 ? ' has' : 's have'} not ordered in the ${fixtureInactiveDays} days before ${fixtures.asOf.slice(0, 10)}.`,
++      };
++    },
++  },
++  {
++    terms: ['Customer', 'Sales order', 'Order total'],
++    matches: /(?:top|biggest|largest|best) customers?|most (?:revenue|sales)|customers? by (?:revenue|sales|order value)/i,
++    sql:
++      'SELECT c.customer_id, c.name, sum(o.total) AS order_total\n' +
++      'FROM analytics.sales_order o\n' +
++      'JOIN analytics.customer c ON c.customer_id = o.customer_id\n' +
++      'GROUP BY c.customer_id, c.name\n' +
++      'ORDER BY order_total DESC, c.customer_id\n' +
++      'LIMIT 5',
++    run(fixtures, tenantId) {
++      const totals = new Map<string, number>();
++      for (const order of fixtures.orders) {
++        if (order.tenantId !== tenantId) continue;
++        totals.set(order.customerId, (totals.get(order.customerId) ?? 0) + order.totalCents);
++      }
++      const names = new Map(
++        fixtures.customers
++          .filter((customer) => customer.tenantId === tenantId)
++          .map((customer) => [customer.id, customer.name]),
++      );
++      const rows = [...totals]
++        .filter(([customerId]) => names.has(customerId))
++        .sort(([leftId, left], [rightId, right]) => right - left || leftId.localeCompare(rightId))
++        .slice(0, 5)
++        .map(([customerId, cents]): Cell[] => [customerId, names.get(customerId)!, dollars(cents)]);
++      const top = rows[0];
++      return {
++        columns: ['customer_id', 'name', 'order_total'],
++        rows,
++        answer: top
++          ? `${top[1]} leads with ${money(Number(top[2]) * 100)} in orders.`
++          : 'There are no sales orders in this workspace.',
++      };
++    },
++  },
++];
++
++/** Fixture answers are synchronous and never fail, which keeps tests simple. */
++export interface FixtureAnalyticsAdapter extends AnalyticsAdapter {
++  answer(question: AnalyticsQuestion): AnswerAnalyticsQuestionOutput;
++}
++
++/**
++ * Deterministic stand-in for Auto Ontology used in CI and offline demos. It recognises a few
++ * distributor questions, computes them from the seeded records of the caller's workspace and
++ * reports everything else as unanswerable instead of guessing.
++ */
++export function createFixtureAnalyticsAdapter(
++  fixtures: DemoFixtures = loadDemoFixtures(),
++): FixtureAnalyticsAdapter {
++  return {
++    answer({ tenantId, question }: AnalyticsQuestion): AnswerAnalyticsQuestionOutput {
++      const intent = intents.find((candidate) => candidate.matches.test(question));
++      if (!intent) {
++        return {
++          status: 'unanswerable',
++          answer:
++            'The fixture semantic layer has no term for this question. It covers overdue invoices, ' +
++            'low-stock SKUs, inactive customers and top customers by order value.',
++          sql: null,
++          columns: [],
++          rows: [],
++          rowCount: 0,
++          truncated: false,
++          steps: ['No glossary term matched the question.'],
++          engine: 'fixture',
++          reviewRequired: true,
++        };
++      }
++      const { columns, rows, answer } = intent.run(fixtures, tenantId);
++      return {
++        status: 'answered',
++        answer,
++        sql: intent.sql.replace('{asOf}', fixtures.asOf.slice(0, 10)),
++        columns,
++        rows,
++        rowCount: rows.length,
++        truncated: false,
++        steps: [
++          'Resolved terms: ' + intent.terms.join(', '),
++          'Computed from the seeded records of this workspace; the SQL targets the analytics views.',
++        ],
++        engine: 'fixture',
++        reviewRequired: true,
++      };
++    },
++  };
++}
+diff --git a/packages/adapters/src/analytics/index.ts b/packages/adapters/src/analytics/index.ts
+new file mode 100644
+index 0000000..0e0aeee
+--- /dev/null
++++ b/packages/adapters/src/analytics/index.ts
+@@ -0,0 +1,12 @@
++export {
++  conversationUuid,
++  createAutoOntologyAdapter,
++  normalizeRows,
++  type AutoOntologyOptions,
++  type AutoOntologyTenant,
++} from './auto-ontology.ts';
++export {
++  createFixtureAnalyticsAdapter,
++  fixtureInactiveDays,
++  fixtureLowStockThreshold,
++} from './fixture.ts';
+diff --git a/packages/adapters/src/fake-providers.ts b/packages/adapters/src/fake-providers.ts
+index 62061c2..d31bca6 100644
+--- a/packages/adapters/src/fake-providers.ts
++++ b/packages/adapters/src/fake-providers.ts
+@@ -1,4 +1,5 @@
+ import type { MessageChannel } from '@bs/contracts';
++import { createFixtureAnalyticsAdapter } from './analytics/fixture.ts';
+ import type { MessageAdapter, ProviderAdapters } from './index.ts';
+ 
+ function simulatedMessage(channel: MessageChannel): MessageAdapter {
+@@ -80,5 +81,6 @@ export function createFakeProviders(): ProviderAdapters {
+         };
+       },
+     },
++    analytics: createFixtureAnalyticsAdapter(),
+   };
+ }
+diff --git a/packages/adapters/src/index.ts b/packages/adapters/src/index.ts
+index 13a9398..48798c4 100644
+--- a/packages/adapters/src/index.ts
++++ b/packages/adapters/src/index.ts
+@@ -1,4 +1,5 @@
+ import type {
++  AnswerAnalyticsQuestionOutput,
+   CompleteLlmInput,
+   CompleteLlmOutput,
+   Customer,
+@@ -34,10 +35,33 @@ export interface ScoringAdapter {
+   profile(customer: Customer): ProviderResult<RunProfileOutput>;
+ }
+ 
++/** A question asked by a verified actor in one workspace. */
++export interface AnalyticsQuestion {
++  tenantId: string;
++  actorId: string;
++  question: string;
++  conversationId: string | null;
++}
++
++/**
++ * Read-only analytics over a governed semantic layer. Implementations never write business
++ * records; a provider failure is returned as `Failed` rather than thrown.
++ */
++export interface AnalyticsAdapter {
++  answer(question: AnalyticsQuestion): ProviderResult<AnswerAnalyticsQuestionOutput | Failed>;
++}
++
+ export interface ProviderAdapters {
+   llm: LlmAdapter;
+   messages: Record<MessageChannel, MessageAdapter>;
+   scoring: ScoringAdapter;
++  analytics: AnalyticsAdapter;
+ }
+ 
+ export { createFakeProviders } from './fake-providers.ts';
++export {
++  createAutoOntologyAdapter,
++  createFixtureAnalyticsAdapter,
++  type AutoOntologyOptions,
++  type AutoOntologyTenant,
++} from './analytics/index.ts';
+diff --git a/packages/adapters/test/analytics/analytics.test.ts b/packages/adapters/test/analytics/analytics.test.ts
+new file mode 100644
+index 0000000..e066322
+--- /dev/null
++++ b/packages/adapters/test/analytics/analytics.test.ts
+@@ -0,0 +1,210 @@
++import assert from 'node:assert/strict';
++import test from 'node:test';
++import {
++  conversationUuid,
++  createAutoOntologyAdapter,
++  createFixtureAnalyticsAdapter,
++  normalizeRows,
++} from '../../src/analytics/index.ts';
++
++const question = {
++  tenantId: 'tenant-rivetquay',
++  actorId: 'actor-operator',
++  question: 'How much is overdue?',
++  conversationId: null,
++};
++const tenant = { baseUrl: 'http://auto-ontology.internal:3000', token: 'token-rivetquay' };
++
++function sse(events: unknown[], { chunk = 7, done = true } = {}) {
++  const body =
++    events.map((event) => 'data: ' + JSON.stringify(event) + '\n\n').join('') +
++    (done ? 'data: [DONE]\n\n' : '');
++  const bytes = new TextEncoder().encode(body);
++  return new ReadableStream<Uint8Array>({
++    start(controller) {
++      // Split across arbitrary boundaries to exercise line buffering.
++      for (let offset = 0; offset < bytes.length; offset += chunk) {
++        controller.enqueue(bytes.slice(offset, offset + chunk));
++      }
++      controller.close();
++    },
++  });
++}
++
++function fakeFetch(respond: (url: string, init: RequestInit) => Response | Promise<Response>) {
++  const requests: { url: string; init: RequestInit }[] = [];
++  const fetcher = (async (url: string, init: RequestInit) => {
++    requests.push({ url, init });
++    return respond(url, init);
++  }) as unknown as typeof fetch;
++  return { fetcher, requests };
++}
++
++test('fixture analytics answers known distributor questions per workspace', () => {
++  const adapter = createFixtureAnalyticsAdapter();
++  const overdue = adapter.answer(question);
++  assert.ok(!('state' in overdue));
++  assert.equal(overdue.status, 'answered');
++  assert.equal(overdue.rows.length, 1);
++  const [[count, balance]] = overdue.rows;
++  assert.equal(typeof count, 'number');
++  assert.equal(typeof balance, 'number');
++  assert.match(overdue.answer, /overdue, totalling \$/);
++
++  const low = adapter.answer({ ...question, question: 'Which SKUs are low stock?' });
++  assert.ok(!('state' in low));
++  assert.ok(low.rows.every((row) => Number(row[2]) < 10));
++
++  const inactive = adapter.answer({ ...question, question: "Which customers haven't ordered lately?" });
++  assert.ok(!('state' in inactive));
++  assert.ok(inactive.rows.length > 0);
++  assert.match(inactive.sql ?? '', /DATE '2026-11-25' - 180/);
++
++  const other = adapter.answer({ ...question, tenantId: 'tenant-spoolharbour', question: 'Top customers?' });
++  assert.ok(!('state' in other));
++  assert.ok(other.rows.every((row) => row[0] !== 'cust-001'), 'no rows leak across workspaces');
++
++  const unknown = adapter.answer({ ...question, question: 'What is our return on ad spend?' });
++  assert.ok(!('state' in unknown));
++  assert.equal(unknown.status, 'unanswerable');
++  assert.deepEqual(unknown.rows, []);
++});
++
++test('auto ontology result events map to the governed answer', async () => {
++  const { fetcher, requests } = fakeFetch(
++    () =>
++      new Response(
++        sse([
++          { type: 'step', node: 'retrieve', phase: 'start' },
++          { type: 'step', node: 'retrieve', phase: 'end', thought: 'Found Invoice.' },
++          { type: 'sql', sql: 'SELECT draft' },
++          {
++            type: 'result',
++            answer: {
++              response: 'Two invoices are overdue, totalling $1,180.00.',
++              sql_code: "SELECT count(*), sum(balance) FROM analytics.invoice WHERE status = 'overdue'",
++              sql_response_from_db: [{ count: 2, sum: '1180.00' }],
++              thoughts: ['Resolved Invoice', 'Validated filter values'],
++            },
++          },
++        ]),
++        { status: 200, headers: { 'content-type': 'text/event-stream' } },
++      ),
++  );
++  const adapter = createAutoOntologyAdapter({ tenant: () => tenant, fetch: fetcher });
++  const result = await adapter.answer(question);
++  assert.ok(!('state' in result));
++  assert.equal(result.status, 'answered');
++  assert.equal(result.engine, 'auto-ontology');
++  assert.deepEqual(result.columns, ['count', 'sum']);
++  assert.deepEqual(result.rows, [[2, '1180.00']]);
++  assert.match(result.sql ?? '', /^SELECT count/);
++  assert.deepEqual(result.steps, ['retrieve', 'Resolved Invoice', 'Validated filter values']);
++
++  const [{ url, init }] = requests;
++  assert.equal(url, 'http://auto-ontology.internal:3000/api/chat/completions');
++  assert.equal((init.headers as Record<string, string>)['x-api-key'], 'token-rivetquay');
++  const body = JSON.parse(String(init.body));
++  assert.deepEqual(body, { question: 'How much is overdue?', prediction: false });
++});
++
++test('conversation IDs are scoped to workspace and actor before reaching the service', async () => {
++  const { fetcher, requests } = fakeFetch(
++    () =>
++      new Response(sse([{ type: 'result', answer: { response: 'Fine.', sql_code: 'SELECT 1' } }])),
++  );
++  const adapter = createAutoOntologyAdapter({ tenant: () => tenant, fetch: fetcher });
++  await adapter.answer({ ...question, conversationId: 'thread-1' });
++  await adapter.answer({ ...question, actorId: 'actor-reader', conversationId: 'thread-1' });
++  const [first, second] = requests.map(({ init }) => JSON.parse(String(init.body)).conversation_id);
++  assert.match(first, /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
++  assert.notEqual(first, second);
++  assert.equal(first, conversationUuid('tenant-rivetquay', 'actor-operator', 'thread-1'));
++});
++
++test('service failures fail closed without leaking the token', async () => {
++  const cases: [Response | Error, string, boolean][] = [
++    [new Response('nope', { status: 401 }), 'unavailable', false],
++    [new Response('busy', { status: 409 }), 'provider_error', true],
++    [new Response('oops', { status: 502 }), 'provider_error', true],
++    [new Response('bad', { status: 422 }), 'provider_error', false],
++    [new Response(sse([{ type: 'error', message: 'Model endpoint failed.' }])), 'provider_error', true],
++    [new Response(sse([{ type: 'step', node: 'x', phase: 'end' }], { done: false })), 'provider_error', true],
++    [new TypeError('fetch failed'), 'unavailable', true],
++  ];
++  for (const [outcome, code, retryable] of cases) {
++    const { fetcher } = fakeFetch(() => {
++      if (outcome instanceof Error) throw outcome;
++      return outcome;
++    });
++    const result = await createAutoOntologyAdapter({ tenant: () => tenant, fetch: fetcher }).answer(
++      question,
++    );
++    assert.ok('state' in result, 'expected a failure for ' + code);
++    assert.equal(result.code, code);
++    assert.equal(result.retryable, retryable);
++    assert.doesNotMatch(JSON.stringify(result), /token-rivetquay/);
++  }
++});
++
++test('an unconfigured workspace never reaches the service', async () => {
++  const { fetcher, requests } = fakeFetch(() => new Response(''));
++  const adapter = createAutoOntologyAdapter({ tenant: () => undefined, fetch: fetcher });
++  const result = await adapter.answer(question);
++  assert.ok('state' in result);
++  assert.equal(result.code, 'unavailable');
++  assert.equal(requests.length, 0);
++});
++
++test('a slow service times out as a retryable provider error', async () => {
++  const { fetcher } = fakeFetch(
++    (_url, init) =>
++      new Promise((_resolve, reject) => {
++        init.signal?.addEventListener('abort', () =>
++          reject(new DOMException('aborted', 'AbortError')),
++        );
++      }),
++  );
++  const adapter = createAutoOntologyAdapter({ tenant: () => tenant, fetch: fetcher, timeoutMs: 20 });
++  const result = await adapter.answer(question);
++  assert.ok('state' in result);
++  assert.equal(result.code, 'provider_error');
++  assert.match(result.message, /timed out/);
++});
++
++test('answers without SQL that decline are unanswerable; rows are capped', async () => {
++  const { fetcher } = fakeFetch(
++    () =>
++      new Response(
++        sse([
++          {
++            type: 'result',
++            answer: { response: "This question can't be answered from this data.", sql_code: '' },
++          },
++        ]),
++      ),
++  );
++  const result = await createAutoOntologyAdapter({ tenant: () => tenant, fetch: fetcher }).answer(
++    question,
++  );
++  assert.ok(!('state' in result));
++  assert.equal(result.status, 'unanswerable');
++  assert.equal(result.sql, null);
++
++  const many = Array.from({ length: 5 }, (_, index) => ({ id: index, note: { nested: true } }));
++  assert.deepEqual(normalizeRows(many, 2), {
++    columns: ['id', 'note'],
++    rows: [
++      [0, '{"nested":true}'],
++      [1, '{"nested":true}'],
++    ],
++    rowCount: 5,
++    truncated: true,
++  });
++  assert.deepEqual(normalizeRows('[[1,"a"],[2,null]]', 10).rows, [
++    [1, 'a'],
++    [2, null],
++  ]);
++  assert.deepEqual(normalizeRows({ columns: ['n'], rows: [[3]] }, 10).columns, ['n']);
++  assert.deepEqual(normalizeRows('not json', 10).rows, []);
++});
+diff --git a/packages/contracts/src/generated.ts b/packages/contracts/src/generated.ts
+index 0228713..a24fb90 100644
+--- a/packages/contracts/src/generated.ts
++++ b/packages/contracts/src/generated.ts
+@@ -519,9 +519,35 @@ export type CompleteLlmOk = {
+   "output": CompleteLlmOutput;
+ };
+ export type CompleteLlmResult = CompleteLlmOk | PendingApproval | Denied | Failed | Unknown;
+-export type ToolName = "order.read" | "customer.read" | "invoice.read" | "purchase.request.read" | "purchase.order.draft" | "purchase.order.approve" | "collections.email.draft" | "message.preview" | "collections.email.send" | "collections.voice.send" | "collections.sms.send" | "workflow.template.run" | "fraud.score" | "forecast.run" | "profile.run" | "chat.run" | "llm.complete";
+-export type ToolCall = ReadOrderRequest | ReadCustomerRequest | ReadInvoiceRequest | ReadPurchaseRequestRequest | DraftPurchaseOrderRequest | ApprovePurchaseOrderRequest | DraftCollectionsEmailRequest | PreviewMessageRequest | SendEmailRequest | SendVoiceRequest | SendSmsRequest | RunWorkflowTemplateRequest | ScoreFraudRequest | RunForecastRequest | RunProfileRequest | RunChatRequest | CompleteLlmRequest;
+-export type ToolResult = ReadOrderResult | ReadCustomerResult | ReadInvoiceResult | ReadPurchaseRequestResult | DraftPurchaseOrderResult | ApprovePurchaseOrderResult | DraftCollectionsEmailResult | PreviewMessageResult | SendEmailResult | SendVoiceResult | SendSmsResult | RunWorkflowTemplateResult | ScoreFraudResult | RunForecastResult | RunProfileResult | RunChatResult | CompleteLlmResult;
++export type AnswerAnalyticsQuestionInput = {
++  "question": string;
++  "conversationId": Id | null;
++};
++export type AnswerAnalyticsQuestionRequest = {
++  "envelope": CallEnvelope;
++  "tool": "analytics.answer.read";
++  "input": AnswerAnalyticsQuestionInput;
++};
++export type AnswerAnalyticsQuestionOutput = {
++  "status": "answered" | "unanswerable";
++  "answer": string;
++  "sql": string | null;
++  "columns": Array<string>;
++  "rows": Array<Array<string | number | boolean | null>>;
++  "rowCount": Count;
++  "truncated": boolean;
++  "steps": Array<string>;
++  "engine": "fixture" | "auto-ontology";
++  "reviewRequired": true;
++};
++export type AnswerAnalyticsQuestionOk = {
++  "state": "ok";
++  "output": AnswerAnalyticsQuestionOutput;
++};
++export type AnswerAnalyticsQuestionResult = AnswerAnalyticsQuestionOk | PendingApproval | Denied | Failed | Unknown;
++export type ToolName = "order.read" | "customer.read" | "invoice.read" | "purchase.request.read" | "purchase.order.draft" | "purchase.order.approve" | "collections.email.draft" | "message.preview" | "collections.email.send" | "collections.voice.send" | "collections.sms.send" | "workflow.template.run" | "fraud.score" | "forecast.run" | "profile.run" | "chat.run" | "llm.complete" | "analytics.answer.read";
++export type ToolCall = ReadOrderRequest | ReadCustomerRequest | ReadInvoiceRequest | ReadPurchaseRequestRequest | DraftPurchaseOrderRequest | ApprovePurchaseOrderRequest | DraftCollectionsEmailRequest | PreviewMessageRequest | SendEmailRequest | SendVoiceRequest | SendSmsRequest | RunWorkflowTemplateRequest | ScoreFraudRequest | RunForecastRequest | RunProfileRequest | RunChatRequest | CompleteLlmRequest | AnswerAnalyticsQuestionRequest;
++export type ToolResult = ReadOrderResult | ReadCustomerResult | ReadInvoiceResult | ReadPurchaseRequestResult | DraftPurchaseOrderResult | ApprovePurchaseOrderResult | DraftCollectionsEmailResult | PreviewMessageResult | SendEmailResult | SendVoiceResult | SendSmsResult | RunWorkflowTemplateResult | ScoreFraudResult | RunForecastResult | RunProfileResult | RunChatResult | CompleteLlmResult | AnswerAnalyticsQuestionResult;
+ export interface ToolInputMap {
+   "order.read": ReadOrderInput;
+   "customer.read": ReadCustomerInput;
+@@ -540,6 +566,7 @@ export interface ToolInputMap {
+   "profile.run": RunProfileInput;
+   "chat.run": RunChatInput;
+   "llm.complete": CompleteLlmInput;
++  "analytics.answer.read": AnswerAnalyticsQuestionInput;
+ }
+ export interface ToolOutputMap {
+   "order.read": ReadOrderOutput;
+@@ -559,6 +586,7 @@ export interface ToolOutputMap {
+   "profile.run": RunProfileOutput;
+   "chat.run": RunChatOutput;
+   "llm.complete": CompleteLlmOutput;
++  "analytics.answer.read": AnswerAnalyticsQuestionOutput;
+ }
+ export interface ToolRequestMap {
+   "order.read": ReadOrderRequest;
+@@ -578,6 +606,7 @@ export interface ToolRequestMap {
+   "profile.run": RunProfileRequest;
+   "chat.run": RunChatRequest;
+   "llm.complete": CompleteLlmRequest;
++  "analytics.answer.read": AnswerAnalyticsQuestionRequest;
+ }
+ export interface ToolResultMap {
+   "order.read": ReadOrderResult;
+@@ -597,6 +626,7 @@ export interface ToolResultMap {
+   "profile.run": RunProfileResult;
+   "chat.run": RunChatResult;
+   "llm.complete": CompleteLlmResult;
++  "analytics.answer.read": AnswerAnalyticsQuestionResult;
+ }
+ export const toolModules = {
+   "order.read": "records",
+@@ -616,4 +646,5 @@ export const toolModules = {
+   "profile.run": "insights",
+   "chat.run": "ai",
+   "llm.complete": "ai",
++  "analytics.answer.read": "insights",
+ } as const satisfies Record<ToolName, ModuleId>;
+diff --git a/packages/contracts/v1/contracts.schema.json b/packages/contracts/v1/contracts.schema.json
+index 635911d..c5fb7da 100644
+--- a/packages/contracts/v1/contracts.schema.json
++++ b/packages/contracts/v1/contracts.schema.json
+@@ -2676,6 +2676,179 @@
+         }
+       ]
+     },
++    "AnswerAnalyticsQuestionInput": {
++      "type": "object",
++      "additionalProperties": false,
++      "properties": {
++        "question": {
++          "type": "string",
++          "pattern": "^[\\s\\S]{1,2000}$"
++        },
++        "conversationId": {
++          "anyOf": [
++            {
++              "$ref": "#/$defs/Id"
++            },
++            {
++              "type": "null"
++            }
++          ]
++        }
++      },
++      "required": [
++        "question",
++        "conversationId"
++      ]
++    },
++    "AnswerAnalyticsQuestionRequest": {
++      "type": "object",
++      "additionalProperties": false,
++      "properties": {
++        "envelope": {
++          "$ref": "#/$defs/CallEnvelope"
++        },
++        "tool": {
++          "enum": [
++            "analytics.answer.read"
++          ]
++        },
++        "input": {
++          "$ref": "#/$defs/AnswerAnalyticsQuestionInput"
++        }
++      },
++      "required": [
++        "envelope",
++        "tool",
++        "input"
++      ]
++    },
++    "AnswerAnalyticsQuestionOutput": {
++      "type": "object",
++      "additionalProperties": false,
++      "properties": {
++        "status": {
++          "enum": [
++            "answered",
++            "unanswerable"
++          ]
++        },
++        "answer": {
++          "type": "string",
++          "minLength": 1
++        },
++        "sql": {
++          "anyOf": [
++            {
++              "type": "string",
++              "minLength": 1
++            },
++            {
++              "type": "null"
++            }
++          ]
++        },
++        "columns": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "rows": {
++          "type": "array",
++          "items": {
++            "type": "array",
++            "items": {
++              "anyOf": [
++                {
++                  "type": "string"
++                },
++                {
++                  "type": "number"
++                },
++                {
++                  "type": "boolean"
++                },
++                {
++                  "type": "null"
++                }
++              ]
++            }
++          }
++        },
++        "rowCount": {
++          "$ref": "#/$defs/Count"
++        },
++        "truncated": {
++          "type": "boolean"
++        },
++        "steps": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "engine": {
++          "enum": [
++            "fixture",
++            "auto-ontology"
++          ]
++        },
++        "reviewRequired": {
++          "enum": [
++            true
++          ]
++        }
++      },
++      "required": [
++        "status",
++        "answer",
++        "sql",
++        "columns",
++        "rows",
++        "rowCount",
++        "truncated",
++        "steps",
++        "engine",
++        "reviewRequired"
++      ]
++    },
++    "AnswerAnalyticsQuestionOk": {
++      "type": "object",
++      "additionalProperties": false,
++      "properties": {
++        "state": {
++          "enum": [
++            "ok"
++          ]
++        },
++        "output": {
++          "$ref": "#/$defs/AnswerAnalyticsQuestionOutput"
++        }
++      },
++      "required": [
++        "state",
++        "output"
++      ]
++    },
++    "AnswerAnalyticsQuestionResult": {
++      "anyOf": [
++        {
++          "$ref": "#/$defs/AnswerAnalyticsQuestionOk"
++        },
++        {
++          "$ref": "#/$defs/PendingApproval"
++        },
++        {
++          "$ref": "#/$defs/Denied"
++        },
++        {
++          "$ref": "#/$defs/Failed"
++        },
++        {
++          "$ref": "#/$defs/Unknown"
++        }
++      ]
++    },
+     "ToolName": {
+       "enum": [
+         "order.read",
+@@ -2694,7 +2867,8 @@
+         "forecast.run",
+         "profile.run",
+         "chat.run",
+-        "llm.complete"
++        "llm.complete",
++        "analytics.answer.read"
+       ]
+     },
+     "ToolCall": {
+@@ -2749,6 +2923,9 @@
+         },
+         {
+           "$ref": "#/$defs/CompleteLlmRequest"
++        },
++        {
++          "$ref": "#/$defs/AnswerAnalyticsQuestionRequest"
+         }
+       ]
+     },
+@@ -2804,6 +2981,9 @@
+         },
+         {
+           "$ref": "#/$defs/CompleteLlmResult"
++        },
++        {
++          "$ref": "#/$defs/AnswerAnalyticsQuestionResult"
+         }
+       ]
+     }
+diff --git a/packages/contracts/v1/openapi.json b/packages/contracts/v1/openapi.json
+index 637f2ac..46d9f2d 100644
+--- a/packages/contracts/v1/openapi.json
++++ b/packages/contracts/v1/openapi.json
+@@ -718,6 +718,48 @@
+           }
+         }
+       }
++    },
++    "/v1/tools/analytics.answer.read": {
++      "post": {
++        "operationId": "AnswerAnalyticsQuestion",
++        "tags": [
++          "insights"
++        ],
++        "description": "The transport verifies tenant and actor claims against the authenticated identity.",
++        "security": [
++          {
++            "bearerAuth": []
++          }
++        ],
++        "requestBody": {
++          "required": true,
++          "content": {
++            "application/json": {
++              "schema": {
++                "$ref": "#/components/schemas/AnswerAnalyticsQuestionRequest"
++              }
++            }
++          }
++        },
++        "responses": {
++          "200": {
++            "description": "Tool result",
++            "content": {
++              "application/json": {
++                "schema": {
++                  "$ref": "#/components/schemas/AnswerAnalyticsQuestionResult"
++                }
++              }
++            }
++          },
++          "400": {
++            "description": "Invalid envelope or tool input"
++          },
++          "401": {
++            "description": "Missing or invalid bearer credentials"
++          }
++        }
++      }
+     }
+   },
+   "components": {
+@@ -3401,6 +3443,179 @@
+           }
+         ]
+       },
++      "AnswerAnalyticsQuestionInput": {
++        "type": "object",
++        "additionalProperties": false,
++        "properties": {
++          "question": {
++            "type": "string",
++            "pattern": "^[\\s\\S]{1,2000}$"
++          },
++          "conversationId": {
++            "anyOf": [
++              {
++                "$ref": "#/components/schemas/Id"
++              },
++              {
++                "type": "null"
++              }
++            ]
++          }
++        },
++        "required": [
++          "question",
++          "conversationId"
++        ]
++      },
++      "AnswerAnalyticsQuestionRequest": {
++        "type": "object",
++        "additionalProperties": false,
++        "properties": {
++          "envelope": {
++            "$ref": "#/components/schemas/CallEnvelope"
++          },
++          "tool": {
++            "enum": [
++              "analytics.answer.read"
++            ]
++          },
++          "input": {
++            "$ref": "#/components/schemas/AnswerAnalyticsQuestionInput"
++          }
++        },
++        "required": [
++          "envelope",
++          "tool",
++          "input"
++        ]
++      },
++      "AnswerAnalyticsQuestionOutput": {
++        "type": "object",
++        "additionalProperties": false,
++        "properties": {
++          "status": {
++            "enum": [
++              "answered",
++              "unanswerable"
++            ]
++          },
++          "answer": {
++            "type": "string",
++            "minLength": 1
++          },
++          "sql": {
++            "anyOf": [
++              {
++                "type": "string",
++                "minLength": 1
++              },
++              {
++                "type": "null"
++              }
++            ]
++          },
++          "columns": {
++            "type": "array",
++            "items": {
++              "type": "string"
++            }
++          },
++          "rows": {
++            "type": "array",
++            "items": {
++              "type": "array",
++              "items": {
++                "anyOf": [
++                  {
++                    "type": "string"
++                  },
++                  {
++                    "type": "number"
++                  },
++                  {
++                    "type": "boolean"
++                  },
++                  {
++                    "type": "null"
++                  }
++                ]
++              }
++            }
++          },
++          "rowCount": {
++            "$ref": "#/components/schemas/Count"
++          },
++          "truncated": {
++            "type": "boolean"
++          },
++          "steps": {
++            "type": "array",
++            "items": {
++              "type": "string"
++            }
++          },
++          "engine": {
++            "enum": [
++              "fixture",
++              "auto-ontology"
++            ]
++          },
++          "reviewRequired": {
++            "enum": [
++              true
++            ]
++          }
++        },
++        "required": [
++          "status",
++          "answer",
++          "sql",
++          "columns",
++          "rows",
++          "rowCount",
++          "truncated",
++          "steps",
++          "engine",
++          "reviewRequired"
++        ]
++      },
++      "AnswerAnalyticsQuestionOk": {
++        "type": "object",
++        "additionalProperties": false,
++        "properties": {
++          "state": {
++            "enum": [
++              "ok"
++            ]
++          },
++          "output": {
++            "$ref": "#/components/schemas/AnswerAnalyticsQuestionOutput"
++          }
++        },
++        "required": [
++          "state",
++          "output"
++        ]
++      },
++      "AnswerAnalyticsQuestionResult": {
++        "anyOf": [
++          {
++            "$ref": "#/components/schemas/AnswerAnalyticsQuestionOk"
++          },
++          {
++            "$ref": "#/components/schemas/PendingApproval"
++          },
++          {
++            "$ref": "#/components/schemas/Denied"
++          },
++          {
++            "$ref": "#/components/schemas/Failed"
++          },
++          {
++            "$ref": "#/components/schemas/Unknown"
++          }
++        ]
++      },
+       "ToolName": {
+         "enum": [
+           "order.read",
+@@ -3419,7 +3634,8 @@
+           "forecast.run",
+           "profile.run",
+           "chat.run",
+-          "llm.complete"
++          "llm.complete",
++          "analytics.answer.read"
+         ]
+       },
+       "ToolCall": {
+@@ -3474,6 +3690,9 @@
+           },
+           {
+             "$ref": "#/components/schemas/CompleteLlmRequest"
++          },
++          {
++            "$ref": "#/components/schemas/AnswerAnalyticsQuestionRequest"
+           }
+         ]
+       },
+@@ -3529,6 +3748,9 @@
+           },
+           {
+             "$ref": "#/components/schemas/CompleteLlmResult"
++          },
++          {
++            "$ref": "#/components/schemas/AnswerAnalyticsQuestionResult"
+           }
+         ]
+       }
+diff --git a/packages/contracts/v1/tools.json b/packages/contracts/v1/tools.json
+index b114c27..045e7c6 100644
+--- a/packages/contracts/v1/tools.json
++++ b/packages/contracts/v1/tools.json
+@@ -5,10 +5,16 @@
+     "input": {
+       "type": "object",
+       "additionalProperties": false,
+-      "properties": { "orderId": { "$ref": "#/$defs/Id" } },
++      "properties": {
++        "orderId": {
++          "$ref": "#/$defs/Id"
++        }
++      },
+       "required": ["orderId"]
+     },
+-    "output": { "$ref": "#/$defs/Order" }
++    "output": {
++      "$ref": "#/$defs/Order"
++    }
+   },
+   "customer.read": {
+     "name": "ReadCustomer",
+@@ -16,10 +22,16 @@
+     "input": {
+       "type": "object",
+       "additionalProperties": false,
+-      "properties": { "customerId": { "$ref": "#/$defs/Id" } },
++      "properties": {
++        "customerId": {
++          "$ref": "#/$defs/Id"
++        }
++      },
+       "required": ["customerId"]
+     },
+-    "output": { "$ref": "#/$defs/Customer" }
++    "output": {
++      "$ref": "#/$defs/Customer"
++    }
+   },
+   "invoice.read": {
+     "name": "ReadInvoice",
+@@ -27,10 +39,16 @@
+     "input": {
+       "type": "object",
+       "additionalProperties": false,
+-      "properties": { "invoiceId": { "$ref": "#/$defs/Id" } },
++      "properties": {
++        "invoiceId": {
++          "$ref": "#/$defs/Id"
++        }
++      },
+       "required": ["invoiceId"]
+     },
+-    "output": { "$ref": "#/$defs/Invoice" }
++    "output": {
++      "$ref": "#/$defs/Invoice"
++    }
+   },
+   "purchase.request.read": {
+     "name": "ReadPurchaseRequest",
+@@ -38,10 +56,16 @@
+     "input": {
+       "type": "object",
+       "additionalProperties": false,
+-      "properties": { "requestId": { "$ref": "#/$defs/Id" } },
++      "properties": {
++        "requestId": {
++          "$ref": "#/$defs/Id"
++        }
++      },
+       "required": ["requestId"]
+     },
+-    "output": { "$ref": "#/$defs/PurchaseRequest" }
++    "output": {
++      "$ref": "#/$defs/PurchaseRequest"
++    }
+   },
+   "purchase.order.draft": {
+     "name": "DraftPurchaseOrder",
+@@ -49,15 +73,23 @@
+     "input": {
+       "type": "object",
+       "additionalProperties": false,
+-      "properties": { "requestId": { "$ref": "#/$defs/Id" } },
++      "properties": {
++        "requestId": {
++          "$ref": "#/$defs/Id"
++        }
++      },
+       "required": ["requestId"]
+     },
+     "output": {
+       "type": "object",
+       "additionalProperties": false,
+       "properties": {
+-        "draft": { "$ref": "#/$defs/PurchaseOrderDraft" },
+-        "approval": { "$ref": "#/$defs/Approval" }
++        "draft": {
++          "$ref": "#/$defs/PurchaseOrderDraft"
++        },
++        "approval": {
++          "$ref": "#/$defs/Approval"
++        }
+       },
+       "required": ["draft", "approval"]
+     }
+@@ -68,10 +100,19 @@
+     "input": {
+       "type": "object",
+       "additionalProperties": false,
+-      "properties": { "draftId": { "$ref": "#/$defs/Id" }, "approvalId": { "$ref": "#/$defs/Id" } },
++      "properties": {
++        "draftId": {
++          "$ref": "#/$defs/Id"
++        },
++        "approvalId": {
++          "$ref": "#/$defs/Id"
++        }
++      },
+       "required": ["draftId", "approvalId"]
+     },
+-    "output": { "$ref": "#/$defs/PurchaseOrder" }
++    "output": {
++      "$ref": "#/$defs/PurchaseOrder"
++    }
+   },
+   "collections.email.draft": {
+     "name": "DraftCollectionsEmail",
+@@ -79,10 +120,16 @@
+     "input": {
+       "type": "object",
+       "additionalProperties": false,
+-      "properties": { "invoiceId": { "$ref": "#/$defs/Id" } },
++      "properties": {
++        "invoiceId": {
++          "$ref": "#/$defs/Id"
++        }
++      },
+       "required": ["invoiceId"]
+     },
+-    "output": { "$ref": "#/$defs/MessagePreview" }
++    "output": {
++      "$ref": "#/$defs/MessagePreview"
++    }
+   },
+   "message.preview": {
+     "name": "PreviewMessage",
+@@ -91,30 +138,48 @@
+       "type": "object",
+       "additionalProperties": false,
+       "properties": {
+-        "invoiceId": { "$ref": "#/$defs/Id" },
+-        "channel": { "$ref": "#/$defs/MessageChannel" }
++        "invoiceId": {
++          "$ref": "#/$defs/Id"
++        },
++        "channel": {
++          "$ref": "#/$defs/MessageChannel"
++        }
+       },
+       "required": ["invoiceId", "channel"]
+     },
+-    "output": { "$ref": "#/$defs/MessagePreview" }
++    "output": {
++      "$ref": "#/$defs/MessagePreview"
++    }
+   },
+   "collections.email.send": {
+     "name": "SendEmail",
+     "module": "collections",
+-    "input": { "$ref": "#/$defs/MessageSendInput" },
+-    "output": { "$ref": "#/$defs/DeliveryReceipt" }
++    "input": {
++      "$ref": "#/$defs/MessageSendInput"
++    },
++    "output": {
++      "$ref": "#/$defs/DeliveryReceipt"
++    }
+   },
+   "collections.voice.send": {
+     "name": "SendVoice",
+     "module": "collections",
+-    "input": { "$ref": "#/$defs/MessageSendInput" },
+-    "output": { "$ref": "#/$defs/DeliveryReceipt" }
++    "input": {
++      "$ref": "#/$defs/MessageSendInput"
++    },
++    "output": {
++      "$ref": "#/$defs/DeliveryReceipt"
++    }
+   },
+   "collections.sms.send": {
+     "name": "SendSms",
+     "module": "collections",
+-    "input": { "$ref": "#/$defs/MessageSendInput" },
+-    "output": { "$ref": "#/$defs/DeliveryReceipt" }
++    "input": {
++      "$ref": "#/$defs/MessageSendInput"
++    },
++    "output": {
++      "$ref": "#/$defs/DeliveryReceipt"
++    }
+   },
+   "workflow.template.run": {
+     "name": "RunWorkflowTemplate",
+@@ -123,9 +188,22 @@
+       "type": "object",
+       "additionalProperties": false,
+       "properties": {
+-        "templateId": { "enum": ["win-back-v1"] },
+-        "mode": { "enum": ["preview", "run"] },
+-        "approvalId": { "anyOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }] }
++        "templateId": {
++          "enum": ["win-back-v1"]
++        },
++        "mode": {
++          "enum": ["preview", "run"]
++        },
++        "approvalId": {
++          "anyOf": [
++            {
++              "$ref": "#/$defs/Id"
++            },
++            {
++              "type": "null"
++            }
++          ]
++        }
+       },
+       "required": ["templateId", "mode", "approvalId"]
+     },
+@@ -133,11 +211,27 @@
+       "type": "object",
+       "additionalProperties": false,
+       "properties": {
+-        "runId": { "$ref": "#/$defs/Id" },
+-        "templateId": { "enum": ["win-back-v1"] },
+-        "status": { "enum": ["previewed", "simulated"] },
+-        "previews": { "type": "array", "items": { "$ref": "#/$defs/MessagePreview" } },
+-        "receipts": { "type": "array", "items": { "$ref": "#/$defs/DeliveryReceipt" } }
++        "runId": {
++          "$ref": "#/$defs/Id"
++        },
++        "templateId": {
++          "enum": ["win-back-v1"]
++        },
++        "status": {
++          "enum": ["previewed", "simulated"]
++        },
++        "previews": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/MessagePreview"
++          }
++        },
++        "receipts": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/DeliveryReceipt"
++          }
++        }
+       },
+       "required": ["runId", "templateId", "status", "previews", "receipts"]
+     }
+@@ -148,21 +242,39 @@
+     "input": {
+       "type": "object",
+       "additionalProperties": false,
+-      "properties": { "orderId": { "$ref": "#/$defs/Id" } },
++      "properties": {
++        "orderId": {
++          "$ref": "#/$defs/Id"
++        }
++      },
+       "required": ["orderId"]
+     },
+     "output": {
+       "type": "object",
+       "additionalProperties": false,
+       "properties": {
+-        "orderId": { "$ref": "#/$defs/Id" },
++        "orderId": {
++          "$ref": "#/$defs/Id"
++        },
+         "rule": {
+           "type": "object",
+           "additionalProperties": false,
+           "properties": {
+-            "score": { "type": "number", "minimum": 0, "maximum": 1 },
+-            "reasons": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+-            "version": { "$ref": "#/$defs/Id" }
++            "score": {
++              "type": "number",
++              "minimum": 0,
++              "maximum": 1
++            },
++            "reasons": {
++              "type": "array",
++              "items": {
++                "type": "string",
++                "minLength": 1
++              }
++            },
++            "version": {
++              "$ref": "#/$defs/Id"
++            }
+           },
+           "required": ["score", "reasons", "version"]
+         },
+@@ -170,12 +282,20 @@
+           "type": "object",
+           "additionalProperties": false,
+           "properties": {
+-            "score": { "type": "number", "minimum": 0, "maximum": 1 },
+-            "artifactId": { "$ref": "#/$defs/Id" }
++            "score": {
++              "type": "number",
++              "minimum": 0,
++              "maximum": 1
++            },
++            "artifactId": {
++              "$ref": "#/$defs/Id"
++            }
+           },
+           "required": ["score", "artifactId"]
+         },
+-        "disposition": { "enum": ["review", "pass"] }
++        "disposition": {
++          "enum": ["review", "pass"]
++        }
+       },
+       "required": ["orderId", "rule", "model", "disposition"]
+     }
+@@ -187,9 +307,24 @@
+       "type": "object",
+       "additionalProperties": false,
+       "properties": {
+-        "series": { "enum": ["weekly_sales", "sku_demand"] },
+-        "skuId": { "anyOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }] },
+-        "horizonWeeks": { "type": "integer", "minimum": 1, "maximum": 12 }
++        "series": {
++          "enum": ["weekly_sales", "sku_demand"]
++        },
++        "skuId": {
++          "anyOf": [
++            {
++              "$ref": "#/$defs/Id"
++            },
++            {
++              "type": "null"
++            }
++          ]
++        },
++        "horizonWeeks": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 12
++        }
+       },
+       "required": ["series", "skuId", "horizonWeeks"]
+     },
+@@ -197,10 +332,21 @@
+       "type": "object",
+       "additionalProperties": false,
+       "properties": {
+-        "status": { "enum": ["fixture", "insufficient_history"] },
+-        "unit": { "enum": ["cents", "items"] },
+-        "artifactId": { "$ref": "#/$defs/Id" },
+-        "points": { "type": "array", "items": { "$ref": "#/$defs/ForecastPoint" } }
++        "status": {
++          "enum": ["fixture", "insufficient_history"]
++        },
++        "unit": {
++          "enum": ["cents", "items"]
++        },
++        "artifactId": {
++          "$ref": "#/$defs/Id"
++        },
++        "points": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/ForecastPoint"
++          }
++        }
+       },
+       "required": ["status", "unit", "artifactId", "points"]
+     }
+@@ -211,18 +357,35 @@
+     "input": {
+       "type": "object",
+       "additionalProperties": false,
+-      "properties": { "customerId": { "$ref": "#/$defs/Id" } },
++      "properties": {
++        "customerId": {
++          "$ref": "#/$defs/Id"
++        }
++      },
+       "required": ["customerId"]
+     },
+     "output": {
+       "type": "object",
+       "additionalProperties": false,
+       "properties": {
+-        "customerId": { "$ref": "#/$defs/Id" },
+-        "segment": { "enum": ["active", "win_back", "abstain"] },
+-        "evidenceIds": { "type": "array", "items": { "$ref": "#/$defs/Id" } },
+-        "artifactId": { "$ref": "#/$defs/Id" },
+-        "reviewRequired": { "enum": [true] }
++        "customerId": {
++          "$ref": "#/$defs/Id"
++        },
++        "segment": {
++          "enum": ["active", "win_back", "abstain"]
++        },
++        "evidenceIds": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/Id"
++          }
++        },
++        "artifactId": {
++          "$ref": "#/$defs/Id"
++        },
++        "reviewRequired": {
++          "enum": [true]
++        }
+       },
+       "required": ["customerId", "segment", "evidenceIds", "artifactId", "reviewRequired"]
+     }
+@@ -234,11 +397,38 @@
+       "type": "object",
+       "additionalProperties": false,
+       "properties": {
+-        "sessionId": { "$ref": "#/$defs/Id" },
+-        "turns": { "type": "array", "items": { "$ref": "#/$defs/Turn" } },
+-        "orderId": { "anyOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }] },
+-        "audioFixtureId": { "anyOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }] },
+-        "route": { "$ref": "#/$defs/LlmRoute" }
++        "sessionId": {
++          "$ref": "#/$defs/Id"
++        },
++        "turns": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/Turn"
++          }
++        },
++        "orderId": {
++          "anyOf": [
++            {
++              "$ref": "#/$defs/Id"
++            },
++            {
++              "type": "null"
++            }
++          ]
++        },
++        "audioFixtureId": {
++          "anyOf": [
++            {
++              "$ref": "#/$defs/Id"
++            },
++            {
++              "type": "null"
++            }
++          ]
++        },
++        "route": {
++          "$ref": "#/$defs/LlmRoute"
++        }
+       },
+       "required": ["sessionId", "turns", "orderId", "audioFixtureId", "route"]
+     },
+@@ -246,10 +436,26 @@
+       "type": "object",
+       "additionalProperties": false,
+       "properties": {
+-        "sessionId": { "$ref": "#/$defs/Id" },
+-        "reply": { "type": "string", "minLength": 1 },
+-        "order": { "anyOf": [{ "$ref": "#/$defs/Order" }, { "type": "null" }] },
+-        "handoff": { "type": "boolean" }
++        "sessionId": {
++          "$ref": "#/$defs/Id"
++        },
++        "reply": {
++          "type": "string",
++          "minLength": 1
++        },
++        "order": {
++          "anyOf": [
++            {
++              "$ref": "#/$defs/Order"
++            },
++            {
++              "type": "null"
++            }
++          ]
++        },
++        "handoff": {
++          "type": "boolean"
++        }
+       },
+       "required": ["sessionId", "reply", "order", "handoff"]
+     }
+@@ -261,10 +467,23 @@
+       "type": "object",
+       "additionalProperties": false,
+       "properties": {
+-        "model": { "$ref": "#/$defs/Id" },
+-        "turns": { "type": "array", "items": { "$ref": "#/$defs/Turn" } },
+-        "maxOutputTokens": { "type": "integer", "minimum": 1, "maximum": 4096 },
+-        "route": { "$ref": "#/$defs/LlmRoute" }
++        "model": {
++          "$ref": "#/$defs/Id"
++        },
++        "turns": {
++          "type": "array",
++          "items": {
++            "$ref": "#/$defs/Turn"
++          }
++        },
++        "maxOutputTokens": {
++          "type": "integer",
++          "minimum": 1,
++          "maximum": 4096
++        },
++        "route": {
++          "$ref": "#/$defs/LlmRoute"
++        }
+       },
+       "required": ["model", "turns", "maxOutputTokens", "route"]
+     },
+@@ -272,13 +491,131 @@
+       "type": "object",
+       "additionalProperties": false,
+       "properties": {
+-        "text": { "type": "string", "minLength": 1 },
+-        "model": { "$ref": "#/$defs/Id" },
+-        "route": { "$ref": "#/$defs/LlmRoute" },
+-        "inputTokens": { "$ref": "#/$defs/Count" },
+-        "outputTokens": { "$ref": "#/$defs/Count" }
++        "text": {
++          "type": "string",
++          "minLength": 1
++        },
++        "model": {
++          "$ref": "#/$defs/Id"
++        },
++        "route": {
++          "$ref": "#/$defs/LlmRoute"
++        },
++        "inputTokens": {
++          "$ref": "#/$defs/Count"
++        },
++        "outputTokens": {
++          "$ref": "#/$defs/Count"
++        }
+       },
+       "required": ["text", "model", "route", "inputTokens", "outputTokens"]
+     }
++  },
++  "analytics.answer.read": {
++    "name": "AnswerAnalyticsQuestion",
++    "module": "insights",
++    "input": {
++      "type": "object",
++      "additionalProperties": false,
++      "properties": {
++        "question": {
++          "type": "string",
++          "pattern": "^[\\s\\S]{1,2000}$"
++        },
++        "conversationId": {
++          "anyOf": [
++            {
++              "$ref": "#/$defs/Id"
++            },
++            {
++              "type": "null"
++            }
++          ]
++        }
++      },
++      "required": ["question", "conversationId"]
++    },
++    "output": {
++      "type": "object",
++      "additionalProperties": false,
++      "properties": {
++        "status": {
++          "enum": ["answered", "unanswerable"]
++        },
++        "answer": {
++          "type": "string",
++          "minLength": 1
++        },
++        "sql": {
++          "anyOf": [
++            {
++              "type": "string",
++              "minLength": 1
++            },
++            {
++              "type": "null"
++            }
++          ]
++        },
++        "columns": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "rows": {
++          "type": "array",
++          "items": {
++            "type": "array",
++            "items": {
++              "anyOf": [
++                {
++                  "type": "string"
++                },
++                {
++                  "type": "number"
++                },
++                {
++                  "type": "boolean"
++                },
++                {
++                  "type": "null"
++                }
++              ]
++            }
++          }
++        },
++        "rowCount": {
++          "$ref": "#/$defs/Count"
++        },
++        "truncated": {
++          "type": "boolean"
++        },
++        "steps": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "engine": {
++          "enum": ["fixture", "auto-ontology"]
++        },
++        "reviewRequired": {
++          "enum": [true]
++        }
++      },
++      "required": [
++        "status",
++        "answer",
++        "sql",
++        "columns",
++        "rows",
++        "rowCount",
++        "truncated",
++        "steps",
++        "engine",
++        "reviewRequired"
++      ]
++    }
+   }
+ }
+diff --git a/packages/core/src/fake-gateway.ts b/packages/core/src/fake-gateway.ts
+index 0c6b6fb..c3bafa2 100644
+--- a/packages/core/src/fake-gateway.ts
++++ b/packages/core/src/fake-gateway.ts
+@@ -162,7 +162,7 @@ export class FakeGateway implements ToolGateway {
+     } else if (
+       !role ||
+       role === 'admin' ||
+-      (role === 'reader' && module !== 'records') ||
++      (role === 'reader' && module !== 'records' && tool !== 'analytics.answer.read') ||
+       (tool === 'purchase.order.approve' && role !== 'approver')
+     ) {
+       result = denied('forbidden');
+@@ -532,6 +532,24 @@ export class FakeGateway implements ToolGateway {
+         return this.acceptsRoute(input.route)
+           ? ok(await this.providers.llm.complete(input))
+           : denied('forbidden');
++      case 'analytics.answer.read': {
++        const question = input.question.trim();
++        if (!question) {
++          return {
++            state: 'failed',
++            code: 'invalid_input',
++            message: 'A question is required.',
++            retryable: false,
++          };
++        }
++        const answer = await this.providers.analytics.answer({
++          tenantId,
++          actorId: envelope.actor.id,
++          question,
++          conversationId: input.conversationId,
++        });
++        return 'state' in answer ? answer : ok(answer);
++      }
+     }
+   }
+ 
+diff --git a/packages/core/src/governance/index.ts b/packages/core/src/governance/index.ts
+index 5350089..a918c8b 100644
+--- a/packages/core/src/governance/index.ts
++++ b/packages/core/src/governance/index.ts
+@@ -21,7 +21,15 @@ import { PlatformError, type BillingLedger, type ResolvedBinding } from '../plat
+ import { GovernanceBilling, billableOutcome, inputTokens, spendAllowed } from './billing.ts';
+ import { ApprovalLedger, matchesBinding } from './approvals.ts';
+ import { OutboxWorker } from './outbox.ts';
+-import { denied, digest, invalidInput, isRetryableOutcome, ok, unavailable } from './results.ts';
++import {
++  denied,
++  digest,
++  invalidInput,
++  isRetryableOutcome,
++  ok,
++  unavailable,
++  unknownOutcome,
++} from './results.ts';
+ import {
+   MemoryGovernanceStore,
+   type GovernanceStore,
+@@ -49,6 +57,18 @@ function allows(role: ActorGrant['role'] | undefined, tool: ToolName) {
+   return role !== undefined && role !== 'admin' && (tool.endsWith('.read') || role === 'operator');
+ }
+ 
++/**
++ * Reads that call a slow external service (tens of seconds). They reserve allowance in one
++ * short transaction, call the provider with no tenant lock held, and settle in a second one.
++ */
++const externalReads: ReadonlySet<ToolName> = new Set<ToolName>(['analytics.answer.read']);
++/** A reservation older than this is treated as abandoned, for example after a crash. */
++const externalReadLeaseMs = 10 * 60_000;
++
++type Admission =
++  | { result: ToolResult }
++  | { admitted: true; occurredAt: string; policyVersion: string };
++
+ function actionKey({ tenantId, actor, idempotencyKey }: CallEnvelope, action: string) {
+   return digest([tenantId, actor.id, actor.kind, action, idempotencyKey]);
+ }
+@@ -212,6 +232,7 @@ export class GovernedGateway implements ToolGateway {
+   call<Request extends ToolCall>(request: Request): Promise<ToolResultMap[Request['tool']]>;
+   call(request: ToolCall): Promise<ToolResult> {
+     const snapshot = structuredClone(request);
++    if (externalReads.has(snapshot.tool)) return this.executeExternalRead(snapshot);
+     return this.serialize(async () => {
+       await this.flushBilling(snapshot.envelope.tenantId);
+       const result = await this.execute(snapshot);
+@@ -462,6 +483,91 @@ export class GovernedGateway implements ToolGateway {
+     });
+   }
+ 
++  private async executeExternalRead(request: ToolCall): Promise<ToolResult> {
++    const { tool, envelope, input } = request;
++    const { tenantId } = envelope;
++    const actionId = actionKey(envelope, tool);
++    const usageId = 'usage-' + actionId;
++    const fingerprint = digest(input);
++    const admission = await this.serialize(() =>
++      this.store.transact(tenantId, async (state): Promise<Admission> => {
++        const occurredAt = this.now();
++        const policyVersion = this.policyVersion();
++        const finish = (result: ToolResult): Admission => {
++          this.appendAudit(state, envelope, tool, actionId, policyVersion, result.state, occurredAt);
++          return { result };
++        };
++        if (!allows(this.role(envelope), tool)) return finish(denied('forbidden'));
++        const cached = state.rows.outcome.get(actionId);
++        if (cached && cached.fingerprint !== fingerprint) {
++          return finish(denied('idempotency_conflict'));
++        }
++        if (cached && cached.result.state !== 'unknown') return finish(cached.result);
++        if (cached) {
++          const reserved = state.rows.usage.get(usageId);
++          const age = reserved ? Date.parse(occurredAt) - Date.parse(reserved.occurredAt) : Infinity;
++          if (age < externalReadLeaseMs) return finish(unknownOutcome(actionId));
++          state.rows.usage.delete(usageId);
++          state.rows.outcome.delete(actionId);
++        }
++        const blocked = await this.checkEntitlement(
++          state,
++          tenantId,
++          toolModules[tool],
++          occurredAt,
++        );
++        if (blocked) return finish(blocked);
++        // Reserve the allowance and mark the action in flight before releasing the lock.
++        state.rows.usage.set(usageId, {
++          id: usageId,
++          tenantId,
++          module: toolModules[tool],
++          outcomeId: actionId,
++          unit: 'actions',
++          quantity: 1,
++          occurredAt,
++        });
++        state.rows.outcome.set(actionId, { fingerprint, result: unknownOutcome(actionId) });
++        return { admitted: true, occurredAt, policyVersion };
++      }),
++    ).catch((): Admission => ({ result: unavailable() }));
++    if (!('admitted' in admission)) return admission.result;
++
++    let result: ToolResult;
++    try {
++      result = await this.handlers.externalRead(request);
++    } catch {
++      result = unavailable();
++    }
++
++    const settled = await this.serialize(() =>
++      this.store.transact(tenantId, (state) => {
++        const counter = state.rows.usage.get(usageId);
++        if (result.state === 'ok') {
++          state.rows.outcome.set(actionId, { fingerprint, result: structuredClone(result) });
++          if (counter) this.billing?.outcome(state, request, result, counter);
++        } else {
++          state.rows.usage.delete(usageId);
++          if (isRetryableOutcome(result)) state.rows.outcome.delete(actionId);
++          else state.rows.outcome.set(actionId, { fingerprint, result: structuredClone(result) });
++        }
++        this.appendAudit(
++          state,
++          envelope,
++          tool,
++          actionId,
++          admission.policyVersion,
++          result.state,
++          admission.occurredAt,
++        );
++        return true;
++      }),
++    ).catch(() => false);
++    await this.flushBilling(tenantId);
++    // An answer that could not be audited is not released.
++    return settled ? result : unavailable();
++  }
++
+   private async execute(request: ToolCall): Promise<ToolResult> {
+     const { tool, envelope, input } = request;
+     const { tenantId, actor } = envelope;
+diff --git a/packages/core/src/governance/tools.ts b/packages/core/src/governance/tools.ts
+index 9be63db..e3fa944 100644
+--- a/packages/core/src/governance/tools.ts
++++ b/packages/core/src/governance/tools.ts
+@@ -319,8 +319,27 @@ export function createToolHandlers(
+       case 'llm.complete':
+         if (!acceptsRoute(input.route)) return denied('forbidden');
+         return context.complete(input);
++      case 'analytics.answer.read':
++        // Long-running reads run outside the tenant transaction through externalRead.
++        return unavailable();
+     }
+   }
+ 
+-  return { dispatch, currentIntent };
++  /** Runs a read that may take tens of seconds. Call it outside any tenant transaction. */
++  async function externalRead(request: ToolCall): Promise<ToolResult> {
++    if (request.tool !== 'analytics.answer.read') return unavailable();
++    const question = request.input.question.trim();
++    if (!question) return invalidInput('A question is required.');
++    const analytics = providers?.analytics;
++    if (!analytics) return unavailable();
++    const answer = await analytics.answer({
++      tenantId: request.envelope.tenantId,
++      actorId: request.envelope.actor.id,
++      question,
++      conversationId: request.input.conversationId,
++    });
++    return 'state' in answer ? answer : ok(answer);
++  }
++
++  return { dispatch, currentIntent, externalRead };
+ }
+diff --git a/packages/core/test/analytics.test.ts b/packages/core/test/analytics.test.ts
+new file mode 100644
+index 0000000..9bb9e28
+--- /dev/null
++++ b/packages/core/test/analytics.test.ts
+@@ -0,0 +1,211 @@
++import assert from 'node:assert/strict';
++import test from 'node:test';
++import { createFakeProviders, type AnalyticsAdapter, type AnalyticsQuestion } from '@bs/adapters';
++import {
++  loadDemoFixtures,
++  type ActorGrant,
++  type AnswerAnalyticsQuestionOutput,
++  type CallEnvelope,
++} from '@bs/contracts';
++import { GovernedGateway } from '../src/governance/index.ts';
++import { verifyAuditExport } from '../src/governance/audit.ts';
++
++const fixtures = loadDemoFixtures();
++const [operator, , reader, , isolation] = fixtures.grants;
++const clock = () => fixtures.asOf;
++const admin: ActorGrant = {
++  tenantId: operator.tenantId,
++  actor: { id: 'actor-admin', kind: 'person' },
++  role: 'admin',
++};
++
++function envelope(key: string, { tenantId, actor }: ActorGrant): CallEnvelope {
++  return {
++    version: 'v1',
++    tenantId,
++    actor,
++    source: 'rest',
++    traceId: 'trace',
++    correlationId: 'analytics',
++    idempotencyKey: key,
++  };
++}
++
++function ask(
++  gateway: GovernedGateway,
++  question: string,
++  key: string,
++  grant: ActorGrant = operator,
++  conversationId: string | null = null,
++) {
++  return gateway.call({
++    tool: 'analytics.answer.read',
++    input: { question, conversationId },
++    envelope: envelope(key, grant),
++  });
++}
++
++function deferred<Value>() {
++  let resolve!: (value: Value) => void;
++  const promise = new Promise<Value>((done) => (resolve = done));
++  return { promise, resolve };
++}
++
++function answered(answer: string): AnswerAnalyticsQuestionOutput {
++  return {
++    status: 'answered',
++    answer,
++    sql: 'SELECT 1',
++    columns: ['one'],
++    rows: [[1]],
++    rowCount: 1,
++    truncated: false,
++    steps: [],
++    engine: 'auto-ontology',
++    reviewRequired: true,
++  };
++}
++
++function gatewayWith(analytics: AnalyticsAdapter, local = fixtures) {
++  return new GovernedGateway({
++    fixtures: local,
++    now: clock,
++    providers: { ...createFakeProviders(), analytics },
++  });
++}
++
++test('analytics answers come from the caller workspace and are metered and audited', async () => {
++  const gateway = new GovernedGateway({ now: clock, providers: createFakeProviders() });
++  const result = await ask(gateway, 'How much is overdue right now?', 'overdue');
++  assert.equal(result.state, 'ok');
++  assert.equal(result.output.status, 'answered');
++  assert.equal(result.output.engine, 'fixture');
++  assert.equal(result.output.reviewRequired, true);
++  assert.deepEqual(result.output.columns, ['overdue_invoices', 'overdue_balance']);
++  assert.match(result.output.sql ?? '', /FROM analytics\.invoice/);
++
++  const foreign = await ask(gateway, 'How much is overdue right now?', 'overdue', isolation);
++  assert.equal(foreign.state, 'ok');
++  assert.notDeepEqual(foreign.output.rows, result.output.rows);
++
++  const usage = await gateway.listUsage(operator.tenantId);
++  assert.equal(usage.filter((event) => event.module === 'insights').length, 1);
++  const audit = await gateway.exportAudit(operator.tenantId);
++  assert.match(audit, /"tool":"analytics.answer.read"/);
++  assert.doesNotMatch(audit, /overdue right now/, 'the audit log must not store question text');
++  assert.equal(verifyAuditExport(audit).valid, true);
++});
++
++test('readers may ask, admins may not, and unknown questions are reported as unanswerable', async () => {
++  const gateway = new GovernedGateway({ now: clock, providers: createFakeProviders() });
++  const asked = await ask(gateway, 'Which SKUs are running low?', 'low', reader);
++  assert.equal(asked.state, 'ok');
++  const denied = await ask(gateway, 'Which SKUs are running low?', 'low', admin);
++  assert.equal(denied.state, 'denied');
++  assert.equal(denied.code, 'forbidden');
++  const unknown = await ask(gateway, 'What was our return on ad spend?', 'ads');
++  assert.equal(unknown.state, 'ok');
++  assert.equal(unknown.output.status, 'unanswerable');
++  assert.equal(unknown.output.sql, null);
++  const blank = await ask(gateway, '   ', 'blank');
++  assert.equal(blank.state, 'failed');
++  assert.equal(blank.code, 'invalid_input');
++});
++
++test('the insights module flag and allowance gate analytics questions', async () => {
++  const local = loadDemoFixtures();
++  for (const entry of local.entitlements) {
++    if (entry.flag.module === 'insights' && entry.tenantId === operator.tenantId) {
++      entry.allowance = 1;
++    }
++    if (entry.flag.module === 'insights' && entry.tenantId === isolation.tenantId) {
++      entry.flag.enabled = false;
++    }
++  }
++  const gateway = new GovernedGateway({ fixtures: local, now: clock, providers: createFakeProviders() });
++  assert.equal((await ask(gateway, 'Who are our top customers?', 'first')).state, 'ok');
++  const exhausted = await ask(gateway, 'Who are our top customers?', 'second');
++  assert.equal(exhausted.state, 'denied');
++  assert.equal(exhausted.code, 'quota_exceeded');
++  const disabled = await ask(gateway, 'Who are our top customers?', 'off', isolation);
++  assert.equal(disabled.state, 'denied');
++  assert.equal(disabled.code, 'module_disabled');
++});
++
++test('a slow analytics answer does not hold the tenant lock for other tools', async () => {
++  const pending = deferred<AnswerAnalyticsQuestionOutput>();
++  const calls: AnalyticsQuestion[] = [];
++  const gateway = gatewayWith({
++    answer(question) {
++      calls.push(question);
++      return pending.promise;
++    },
++  });
++  const slow = ask(gateway, 'Revenue by region last quarter?', 'slow', operator, 'thread-1');
++  // Let the admission transaction run, then use the gateway while the answer is outstanding.
++  await new Promise((resolve) => setImmediate(resolve));
++  const read = await gateway.call({
++    tool: 'order.read',
++    input: { orderId: 'ord-001' },
++    envelope: envelope('read-during-slow', operator),
++  });
++  assert.equal(read.state, 'ok');
++  assert.deepEqual(calls, [
++    {
++      tenantId: operator.tenantId,
++      actorId: operator.actor.id,
++      question: 'Revenue by region last quarter?',
++      conversationId: 'thread-1',
++    },
++  ]);
++
++  // A same-key retry while the first call is in flight does not start a second provider call.
++  const duplicate = await ask(gateway, 'Revenue by region last quarter?', 'slow', operator, 'thread-1');
++  assert.equal(duplicate.state, 'unknown');
++  const conflict = await ask(gateway, 'Something else entirely?', 'slow');
++  assert.equal(conflict.state, 'denied');
++  assert.equal(conflict.code, 'idempotency_conflict');
++
++  pending.resolve(answered('Done.'));
++  const result = await slow;
++  assert.equal(result.state, 'ok');
++  assert.deepEqual(await ask(gateway, 'Revenue by region last quarter?', 'slow', operator, 'thread-1'), result);
++  assert.equal(calls.length, 1, 'a completed same-key retry is served from the outcome cache');
++});
++
++test('a retryable provider failure releases the reserved allowance and the same key', async () => {
++  let attempts = 0;
++  const gateway = gatewayWith({
++    answer() {
++      attempts += 1;
++      if (attempts === 1) {
++        return {
++          state: 'failed',
++          code: 'provider_error',
++          message: 'The analytics service timed out.',
++          retryable: true,
++        };
++      }
++      return answered('Recovered.');
++    },
++  });
++  const failed = await ask(gateway, 'Overdue total?', 'retry');
++  assert.equal(failed.state, 'failed');
++  assert.equal((await gateway.listUsage(operator.tenantId)).length, 0);
++  const recovered = await ask(gateway, 'Overdue total?', 'retry');
++  assert.equal(recovered.state, 'ok');
++  assert.equal(attempts, 2);
++  assert.equal((await gateway.listUsage(operator.tenantId)).length, 1);
++});
++
++test('a thrown provider error is reported as unavailable without metering', async () => {
++  const gateway = gatewayWith({
++    answer() {
++      throw new Error('socket hang up');
++    },
++  });
++  const result = await ask(gateway, 'Overdue total?', 'throw');
++  assert.equal(result.state, 'failed');
++  assert.equal(result.code, 'unavailable');
++  assert.equal((await gateway.listUsage(operator.tenantId)).length, 0);
++});
+diff --git a/workers/bs_worker/contracts_v1.py b/workers/bs_worker/contracts_v1.py
+index 9e04ef7..ebc8915 100644
+--- a/workers/bs_worker/contracts_v1.py
++++ b/workers/bs_worker/contracts_v1.py
+@@ -694,10 +694,42 @@ class CompleteLlmOk(ContractModel):
+ CompleteLlmResult: TypeAlias = CompleteLlmOk | PendingApproval | Denied | Failed | Unknown
+ 
+ 
+-ToolName: TypeAlias = Literal["order.read", "customer.read", "invoice.read", "purchase.request.read", "purchase.order.draft", "purchase.order.approve", "collections.email.draft", "message.preview", "collections.email.send", "collections.voice.send", "collections.sms.send", "workflow.template.run", "fraud.score", "forecast.run", "profile.run", "chat.run", "llm.complete"]
++class AnswerAnalyticsQuestionInput(ContractModel):
++    question: Annotated[str, Field(pattern="^[\\s\\S]{1,2000}$")]
++    conversationId: Id | None
+ 
+ 
+-ToolCall: TypeAlias = ReadOrderRequest | ReadCustomerRequest | ReadInvoiceRequest | ReadPurchaseRequestRequest | DraftPurchaseOrderRequest | ApprovePurchaseOrderRequest | DraftCollectionsEmailRequest | PreviewMessageRequest | SendEmailRequest | SendVoiceRequest | SendSmsRequest | RunWorkflowTemplateRequest | ScoreFraudRequest | RunForecastRequest | RunProfileRequest | RunChatRequest | CompleteLlmRequest
++class AnswerAnalyticsQuestionRequest(ContractModel):
++    envelope: CallEnvelope
++    tool: Literal["analytics.answer.read"]
++    input: AnswerAnalyticsQuestionInput
++
++
++class AnswerAnalyticsQuestionOutput(ContractModel):
++    status: Literal["answered", "unanswerable"]
++    answer: Annotated[str, Field(min_length=1)]
++    sql: Annotated[str, Field(min_length=1)] | None
++    columns: list[str]
++    rows: list[list[str | float | bool | None]]
++    rowCount: Count
++    truncated: bool
++    steps: list[str]
++    engine: Literal["fixture", "auto-ontology"]
++    reviewRequired: Literal[True]
++
++
++class AnswerAnalyticsQuestionOk(ContractModel):
++    state: Literal["ok"]
++    output: AnswerAnalyticsQuestionOutput
++
++
++AnswerAnalyticsQuestionResult: TypeAlias = AnswerAnalyticsQuestionOk | PendingApproval | Denied | Failed | Unknown
++
++
++ToolName: TypeAlias = Literal["order.read", "customer.read", "invoice.read", "purchase.request.read", "purchase.order.draft", "purchase.order.approve", "collections.email.draft", "message.preview", "collections.email.send", "collections.voice.send", "collections.sms.send", "workflow.template.run", "fraud.score", "forecast.run", "profile.run", "chat.run", "llm.complete", "analytics.answer.read"]
++
++
++ToolCall: TypeAlias = ReadOrderRequest | ReadCustomerRequest | ReadInvoiceRequest | ReadPurchaseRequestRequest | DraftPurchaseOrderRequest | ApprovePurchaseOrderRequest | DraftCollectionsEmailRequest | PreviewMessageRequest | SendEmailRequest | SendVoiceRequest | SendSmsRequest | RunWorkflowTemplateRequest | ScoreFraudRequest | RunForecastRequest | RunProfileRequest | RunChatRequest | CompleteLlmRequest | AnswerAnalyticsQuestionRequest
+ 
+ 
+-ToolResult: TypeAlias = ReadOrderResult | ReadCustomerResult | ReadInvoiceResult | ReadPurchaseRequestResult | DraftPurchaseOrderResult | ApprovePurchaseOrderResult | DraftCollectionsEmailResult | PreviewMessageResult | SendEmailResult | SendVoiceResult | SendSmsResult | RunWorkflowTemplateResult | ScoreFraudResult | RunForecastResult | RunProfileResult | RunChatResult | CompleteLlmResult
++ToolResult: TypeAlias = ReadOrderResult | ReadCustomerResult | ReadInvoiceResult | ReadPurchaseRequestResult | DraftPurchaseOrderResult | ApprovePurchaseOrderResult | DraftCollectionsEmailResult | PreviewMessageResult | SendEmailResult | SendVoiceResult | SendSmsResult | RunWorkflowTemplateResult | ScoreFraudResult | RunForecastResult | RunProfileResult | RunChatResult | CompleteLlmResult | AnswerAnalyticsQuestionResult
